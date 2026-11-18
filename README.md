@@ -20,85 +20,56 @@ The software is **still under active development**: features, methods, and
 numerical results may change, and some parts are still being validated.
 **Suggestions for improvement are very welcome.**
 
-## Status
+## Two kinds of calculation
 
-Local single-user Streamlit UI for the simulator. The numerical engine in
-[`src/`](src/) is reused as-is (no fork, no duplication) — the UI only wraps it.
+SHARC-Orbit does two different things, and it matters which one you are using.
 
-<details>
-<summary><strong>What the UI covers today</strong></summary>
+**Single-entry follows the Recommendation.** It checks one non-GSO system
+against the single-entry epfd↓ limits of Article 22. The calculation is the
+one defined in Recommendation ITU-R S.1503-4: it searches for the worst-case
+geometry, simulates the epfd↓ over time, builds the CCDF and gives a Pass or
+Fail for each limit point (Table 17), with a summary report laid out as in
+§D7.3. This part changes only to follow the Recommendation or to fix a defect.
 
-- **Single-entry EPFD↓** (ITU-R S.1503-4) from SRS/ITU `.mdb` filings — WCG↓
-  search, dual time-step, Article 22 limit checks. Geometry comes from the
-  §D.3.1 **WCGA** (optionally **territorial** — pick countries to restrict the
-  ES domain, with a per-orbit RAAN sweep), a **defined geometry** (one fixed
-  ES/GSO point, no search, to reproduce a published or reference run), or an
-  **ES×GSO grid** without WCGA. The WCGA latitude sweep and the EPFD↓
-  time-chunk sweep are optionally distributed across the same Ray cluster
-  (parity-preserving; a no-op when standalone).
-- **Track-duration satellite selection (S.1503-4 §D5.1.4.2)** — reads the
-  §B3.3 operating-parameter masks (MIN_EXCLUDE / MIN_ELEV / MAX_CO_FREQ /
-  MIN_DURATION) from the mask `.mdb` (`f_mask='R'`) or an uploaded XML and
-  picks §D5.1.4.1 or §D5.1.4.2 **per band examined** — data-driven, not a user
-  choice. The windowed engine runs one §D5.1.3 timeline and reports the
-  worst-per-level envelope across window sets, with Step 19/20 diagnostics on
-  Results and in `summary.html`.
-- **SNS mutually-exclusive configurations** — reads the AP4 config fields
-  (`multi_config_type` / `nbr_config` / `orbit_set_id`) and, for `'M'` filings,
-  shows an S/M badge and lets you pick which orbit-set configuration is
-  simulated, so distinct configs are never summed into one fictitious
-  constellation.
-- **Manual / parametric NGSO systems** — define a system with no filing via a
-  constellation-template wizard (Walker δ/★, equatorial ring, train, Molniya,
-  Tundra, IGSO, multi-shell), edit the plane list, preview on the 3D globe,
-  attach a PFD mask, and launch EPFD↓ through the same engine path as MDB
-  filings; optionally register it as a real `.mdb` filing pair or YAML+XML.
-- **Parametric PFD-mask generator** (S.1503-4 Part C) — build a PFD mask from
-  beam parameters (native Option 1 α×Δlon or Option 2 Az/El) with GSO-arc
-  mitigation (beam-off / α-cutoff) and an operating-latitude band, and export
-  round-trippable C4.2 XML usable directly as a Manual-System mask.
-- **Per-run artifacts + §D7.3 report** — every finished run drops CCDF /
-  histogram / timeseries / geometry / Table 17 CSVs and PNGs, a `summary.html`
-  examination report (Pass/Fail statement + Table 17 + CDF), an ITU-style
-  multi-sheet XLSX, and a one-click Download-all `.zip`.
-- **Constellation / footprint viewer** — the constellation by **Article 22
-  scenario**, with the satellites that actually emit in band resolved from
-  `grp ⋈ mask_lnk1`, per-satellite mask footprints and an emphasized-equator
-  graticule. Built straight from a registered filing — no run needed.
-- **Resolution 76 multi-system aggregation** — methods 1–4 (studies, methods
-  under review), optionally distributed across a Ray cluster. A method_3 joint
-  run persists mid-run snapshots, so cancelling a multi-hour job still leaves
-  usable output.
-- **Campaign launcher + dashboard** — queue a batch of runs from one Article 22
-  scenario / band selection, then follow the child runs and export the campaign
-  workbook.
-- **Compare against an external results `.mdb`** — upload one or more SHARC /
-  BR results databases on Results; their CCDF curves overlay on the chart and
-  their worst-case geometry is printed beside the run's own.
-- **National band occupancy** — any administration's licensed stations (upload
-  your own table) plus any number of registered filing catalogues: an SRS from
-  a BR IFIC ISO, or one you upload. The public weekly `ificXXXX.mdb` is not a
-  source. Each catalogue stays separate, so a new filing can be compared
-  against what is already indexed. Filters: source, country, orbit and letter
-  band. Select systems to plot occupied bands and their common overlap (same
-  strip chart as Aggregate).
+**Aggregate is a set of studies.** It combines several non-GSO systems and
+compares them with the aggregate epfd↓ limits of Resolution 76. No ITU-R
+Recommendation defines this calculation yet. SHARC-Orbit offers four candidate
+methods that are being discussed in ITU-R WP 4A. Their results show the
+Resolution 76 curves for reference but give no Pass or Fail, and the methods
+may change from one version to the next.
 
-</details>
+| You want to… | Use | Kind |
+|---|---|---|
+| Check one system against Article 22 | **Single-entry** page, geometry source *WCGA* | Recommendation |
+| Reproduce a published run at a known geometry | **Single-entry**, geometry source *Defined geometry* | Option outside the Recommendation |
+| Look for the worst case only inside some countries | **Single-entry**, *territorial WCGA* | Option outside the Recommendation |
+| See how one system behaves over a grid of earth stations | **Single-entry**, geometry source *ES×GSO grid* | Study |
+| Combine several systems | **Aggregate** (one method) or **Launcher** (several methods at once) | Study |
 
-> **Architecture:** for the design, module layout, and data flow of the UI and
-> engine, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+Options outside the Recommendation are off by default. Every run saves its
+settings, and most of these options are also stated in the results and in the
+report of the run.
+
+The code is organised around the same split. Developers can find which module
+belongs to which side in
+[`ARCHITECTURE.md`, section 2](ARCHITECTURE.md#2-normative-scope-single-entry-vs-aggregate-studies).
 
 ---
 
 ## How to use this README
 
-Three operational sections (use the one that matches your situation). Platform
-walkthroughs and the longer reference blocks are folded — click a heading to
-expand it.
+If you only want to run simulations:
 
-1. [First Installation of SHARC-Orbit](#first-installation) — machine has no working copy yet.
-2. [Updating SHARC-Orbit version](#updating) — SHARC-Orbit is already installed; you only need a newer `main` (git pull, or a GitHub ZIP on Windows).
-3. [Executing SHARC-Orbit simulations](#executing) — start the UI and run studies.
+1. [Install SHARC-Orbit](#first-installation) on a computer that does not have
+   it yet, or [update it](#updating) if it is already installed.
+2. [Start the app and run a simulation](#executing).
+3. If something goes wrong, see [Troubleshooting](#troubleshooting).
+
+[What SHARC-Orbit covers](#what-it-covers) lists the features of each kind of
+calculation. The sections after Troubleshooting (layout, isolation rules,
+distributed processing, roadmap) are reference material for developers and for
+whoever runs a computing cluster. Long platform walkthroughs are folded: click a
+heading to expand it.
 
 **Native Windows is the standard local path** and is documented in this file
 ([install](#windows) · [run](#executing) · [update](#updating) ·
@@ -796,11 +767,20 @@ loopback address.
 
 </details>
 
-**After the UI is up**
+**Your first run**
 
-1. **Upload** — send SRS / mask `.mdb` (or YAML+XML) through the app.
-2. **Single-entry** or **Aggregate** — configure and start the run.
-3. **Status / Results** — logs, CCDF, Table 17, `summary.html`, download zip.
+1. **Upload**: send the filing's SRS `.mdb` and its mask `.mdb` through the app.
+   A system defined on the **Manual system** page can come as YAML + XML.
+2. **Single-entry**: pick the system, keep the geometry source on *WCGA* and the
+   other settings on their defaults, and start the run. The defaults follow the
+   Recommendation.
+3. **Status**: follow the progress and the log while the run works.
+4. **Results**: the CCDF against the Article 22 limits, the Pass/Fail table
+   (Table 17), the `summary.html` report and a zip with every file of the run.
+
+For an aggregate study, select two or more systems on **Aggregate**, choose a
+method and start it. Results then shows the aggregate CCDF with the
+Resolution 76 curves for reference, without a Pass/Fail verdict.
 
 The first numerical call in a session can take several extra seconds (Numba
 JIT). Later calls of the same specialisation are faster. That delay is
@@ -811,43 +791,171 @@ documented under [Distributed processing (Ray)](#distributed-processing-ray).
 
 ---
 
+<a id="what-it-covers"></a>
+
+## What SHARC-Orbit covers
+
+SHARC-Orbit runs locally as a single-user app in the browser (Streamlit). The
+numerical engine in [`src/`](src/) does the calculations; the app only
+prepares the inputs, launches the runs and shows the results.
+
+<details>
+<summary><strong>Single-entry: Recommendation ITU-R S.1503-4</strong></summary>
+
+- **Single-entry epfd↓** from SRS/ITU `.mdb` filings: worst-case geometry
+  search (§D.3.1 WCGA), time simulation with the dual time step, Article 22
+  limit check. The WCGA latitude sweep and the time simulation can be spread
+  over a Ray cluster without changing the result.
+- **Satellite selection by track duration (§D5.1.4.2)**: reads the §B3.3
+  operating parameters (MIN_EXCLUDE / MIN_ELEV / MAX_CO_FREQ / MIN_DURATION)
+  from the mask `.mdb` (`f_mask='R'`) or an uploaded XML. Whether §D5.1.4.1 or
+  §D5.1.4.2 applies is decided by the filing data for each band, as the
+  Recommendation requires, not by the user. Results and `summary.html` show the
+  worst-per-level envelope across window sets and the Step 19/20 diagnostics.
+- **Mutually exclusive configurations (SNS)**: reads `multi_config_type` /
+  `nbr_config` / `orbit_set_id` and, for `'M'` filings, lets you pick which
+  configuration to simulate, so distinct configurations are never summed into
+  one constellation.
+- **Results and report**: every finished run writes CCDF, histogram, time
+  series, geometry and Table 17 files (CSV and PNG), a `summary.html`
+  examination-style report (Pass/Fail statement, Table 17, CDF), an ITU-style
+  XLSX workbook and a Download-all `.zip`.
+- **Comparison with an external results `.mdb`**: upload SHARC or BR results
+  databases on Results to overlay their CCDF curves and show their worst-case
+  geometry beside the run's own.
+- **Options outside the Recommendation** (off by default, saved with the run's
+  settings): a *defined geometry* (one fixed earth-station/GSO point, to
+  reproduce a published or reference run), the *territorial WCGA* (worst case
+  searched only inside selected countries, with a per-orbit RAAN sweep), the
+  S.1503-2 emulation and the other switches listed in
+  [`ARCHITECTURE.md` §5.1](ARCHITECTURE.md#51-normative-flow).
+
+</details>
+
+<details>
+<summary><strong>Aggregate: Resolution 76 studies</strong></summary>
+
+- **Aggregation methods 1 to 4**: candidate ways of combining several systems,
+  under discussion in ITU-R WP 4A. They can be spread over a Ray cluster. A
+  method 3 joint run saves partial results as it goes, so cancelling a long run
+  still leaves usable output.
+- **Campaign launcher and dashboard**: queue several methods from one Article 22
+  scenario or band selection, follow the runs and export the campaign workbook.
+- **ES×GSO grid for one system** (on the Single-entry page): the epfd↓ of a
+  single system over a grid of earth stations and GSO pointings, without the
+  worst-case geometry search. It uses the aggregate machinery and is a study,
+  not the Recommendation's examination.
+
+</details>
+
+<details>
+<summary><strong>Supporting tools</strong></summary>
+
+These tools prepare inputs or give context. They are not part of either
+calculation.
+
+- **Manual / parametric non-GSO systems**: define a system with no filing via a
+  constellation-template wizard (Walker δ/★, equatorial ring, train, Molniya,
+  Tundra, IGSO, multi-shell), edit the plane list, preview it on the 3D globe,
+  attach a pfd mask and run it through the same engine as a filing; optionally
+  save it as a real `.mdb` filing pair or as YAML + XML. A hypothetical system
+  is not a filing, so its results describe a study case.
+- **Parametric pfd-mask generator** (S.1503-4 Part C): build a pfd mask from
+  beam parameters (Option 1 α×Δlon or Option 2 Az/El) with GSO-arc mitigation
+  (beam-off / α-cutoff) and an operating-latitude band, and export C4.2 XML that
+  the Manual system page accepts.
+- **Mask viewer**: interactive view of a filed pfd mask.
+- **Constellation / footprint viewer**: the constellation by Article 22
+  scenario, with the satellites that emit in band (`grp ⋈ mask_lnk1`),
+  per-satellite mask footprints and an emphasised equator. Built from a
+  registered filing, no run needed.
+- **National band occupancy**: any administration's licensed stations (upload
+  your own table) plus any number of registered filing catalogues (an SRS from
+  a BR IFIC ISO, or one you upload; the public weekly `ificXXXX.mdb` is not a
+  source). Filter by source, country, orbit and letter band, and plot occupied
+  bands and their common overlap.
+
+</details>
+
+> **Architecture:** for the design, the module layout and the data flow of the
+> app and the engine, see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+---
+
+<a id="troubleshooting"></a>
+
+## Troubleshooting
+
+<details>
+<summary>Symptom / cause / fix (install, run, engine)</summary>
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| "0 notices detected" on Upload | unsupported/corrupt MDB, or `non_geo` absent | confirm the file is a valid SRS MDB |
+| Streamlit very slow to start | Numba cold-start JIT | First call always takes 5–10 s extra; subsequent calls fast |
+| Streamlit reads `/mnt/c` | repo in Windows filesystem | move to `~/projects/` inside WSL2 |
+| ImportError `from src.X` / `No module named src` | PYTHONPATH not set, or not run from the repository root | Linux/macOS/WSL2: `export PYTHONPATH="$(pwd)"`. Windows: `$env:PYTHONPATH = (Get-Location).Path` |
+| `No module named streamlit` / other import errors | venv missing the pinned deps | re-run `uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt` (or the Linux equivalent) |
+| Run ends with "no valid geometry" | The WCG↓ search cleared no worst-case GSO geometry against the store criteria (min elevation ε₀, εGSO, exclusion angle α₀, PFD mask) under the current knobs — a legitimate outcome, not a crash | Relax the gating knobs named in the message (min elevation / exclusion angle), widen the geometry grid, or check the filing's band / mask |
+| Manual system "invalid manual geometry" | A manual earth-station / GSO coordinate is out of range | Enter valid earth-station lat/lon and a valid GSO longitude on the Manual system page |
+| Windows: `Remove-Item .venv` → "being used by another process" | Streamlit / a worker `python.exe` still holds files in `.venv` | Stop Streamlit (`Ctrl+C`), confirm with `Get-Process python`, then delete |
+| Manual system → "Register as filing" writes YAML instead of `.mdb` | No JDK with `jdk.compiler` on PATH (a JRE is not enough) | Install a full JDK ([§ 1](#windows)); the YAML+XML fallback is otherwise fully functional |
+| `winget` not recognized | App Installer is registered asynchronously after the first login — or, on Windows Server / Sandbox, is genuinely absent | Register it and reopen PowerShell: `Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe`. If it is truly absent, build a [portable WinGet](#winget-bootstrap) (no Administrator, no Microsoft Store needed). On Windows other than 10 / 11, also allow `aka.ms` and `download.microsoft.com` — see the [Restricted network](#firewall-allowlist) disclaimer |
+| `winget` worked, then stopped being recognized mid-install | a `PATH` refresh from the registry dropped the session-only portable entry | re-add it: `$env:PATH = "$env:LOCALAPPDATA\WinGetPortable\x64;" + $env:PATH` |
+| `git` / `gh` / `uv` not recognized (`CommandNotFoundException`) | `PATH` in this window is stale | re-run the last two lines of [§ 1a](#windows). Opening a new tab does **not** help: Windows Terminal tabs and the VS Code integrated terminal both inherit the environment of the app that is already running |
+| `repository not found` | GitHub CLI not signed in, or org SSO not authorized | `gh auth status`, then `gh auth login --hostname github.com --git-protocol https --web`. Org uses SSO: `gh auth refresh -h github.com` and authorize in the browser |
+| `Your local changes … would be overwritten` on pull | tracked files were edited locally | copy them aside or commit them on another branch, then pull again |
+| `Not possible to fast-forward` | local `main` has commits GitHub does not | `git switch -c backup-local-main`, then ask whoever maintains the clone. Never force with plain `git pull` or `reset --hard` |
+| `.venv` Python is not 3.12.3 | interpreter was upgraded or the venv was created with a different patch | Stop Streamlit first, then `Remove-Item -Recurse -Force .\.venv` and redo [§ 1c](#windows) |
+| Port 8501 busy | another Streamlit (or process) already bound that port | append `--server.port 8502` to the run command and open `http://localhost:8502` |
+| `Activate.ps1` blocked by ExecutionPolicy | activation is never needed | call `.venv\Scripts\python.exe` directly, or use the [start script](#optional-start-script) |
+| Dependency compile error mentioning C/C++ | a wheel is missing for this platform and pip tries to build from source | Install **Microsoft Visual C++ Build Tools** — only if the error explicitly asks for it |
+
+</details>
+
 ## Layout
 
 <details>
 <summary>Engine (<code>src/</code>) and UI (<code>streamlit_app/</code>) trees</summary>
 
+Tags on the engine files: **[R]** single-entry calculation of Recommendation
+ITU-R S.1503-4 · **[O]** option outside the Recommendation on the single-entry
+path · **[S]** aggregate studies (Resolution 76) · **[T]** supporting tool.
+`ARCHITECTURE.md` §2 explains the split and the few places where the two sides
+still share code.
+
 ```
-src/                            # numerical engine (ITU-R S.1503-4), pure Python — the UI wraps it
-├── main.py                     # WCG↓ pipeline entrypoint (ITU-R S.1503-4)
-├── constants.py                # physical constants + Earth model (S.1503-4)
-├── coordinates.py              # ECI / ECEF / LLA / topocentric transforms
-├── orbit_propagator.py         # Kepler + J2 propagator, Walker constellations
-├── time_step.py                # time-step + step-count (S.1503-4 §D.4)
-├── geometry.py                 # α / X angle + orbital geometry (Numba)
-├── antenna.py                  # ITU antenna patterns (GSO / BSS earth stations)
-├── pfd_mask.py                 # PFD mask read + interpolation (CSV / XML)
-├── mask_converter.py           # PFD mask α/Δlon ↔ Az/El conversion
-├── mask_generator.py           # parametric PFD mask generator (Part C: Az/El Option 2 + native α/Δlon Option 1)
-├── wcg_search.py               # Worst-Case Geometry search (S.1503-4 §D.3)
-├── country_constrained_wcg.py  # same §D.3.1 WCGA, ES restricted to country polygons (+ per-orbit RAAN sweep)
-├── epfd_calculator.py          # EPFD↓ computation + statistics — per-step §D5.1.4.1 path AND the §D5.1.4.2 windowed track-duration path (sliding windows, per-window CCDF envelope, or_rescues_capped); MIN_DURATION picks which
-├── epfd_stream_accumulator.py  # O(1)-memory streaming EPFD↓ accumulator
-├── srs_reader.py               # SRS/ITU .mdb reader (pure-Python access-parser; also YAML SRS-equivalent)
-├── operating_params.py         # §B3.3 non-GSO operating-parameter masks (MIN_EXCLUDE / MIN_ELEV / MAX_CO_FREQ / MIN_DURATION / MIN_ANGLE_AT_ES) + §B5.2 validation; read from the masks .mdb (f_mask='R' / mask_lnk3) or an uploaded XML — selects §D5.1.4.1 vs §D5.1.4.2 per band
-├── constellation_templates.py  # parametric NGSO patterns (Walker, ring, train, Molniya, Tundra, IGSO, multi-shell)
-├── mdb_writer.py               # write manual system → real JET4 .mdb pair (Java/Jackcess helper)
-├── exceptions.py               # domain exceptions (NoValidGeometry, InvalidManualGeometry)
-├── article22_tables.py         # ITU-R Article 22 EPFD↓ limits (Tables 22-1A..E)
-├── resolution76_tables.py      # ITU-R Resolution 76 aggregate EPFD limits
-├── export_visualization.py     # export results to CZML (CesiumJS viewer)
-├── orbit_tracks_parquet.py     # segmented ECEF orbit tracks → Parquet (CZML)
-├── s1503_figure13_wcg_lon.py   # S.1503-4 Figure 13 longitudinal WCG correction
-├── launcher_ui.py              # legacy standalone HTTP launcher (unused by Streamlit)
+src/                            # numerical engine, pure Python — the UI wraps it
+├── main.py                     # [R] WCG↓ pipeline entrypoint (ITU-R S.1503-4)
+├── constants.py                # [R] physical constants + Earth model (S.1503-4)
+├── coordinates.py              # [R] ECI / ECEF / LLA / topocentric transforms
+├── orbit_propagator.py         # [R] Kepler + J2 propagator, Walker constellations
+├── time_step.py                # [R] time-step + step-count (S.1503-4 §D.4)
+├── geometry.py                 # [R] α / X angle + orbital geometry (Numba)
+├── antenna.py                  # [R] ITU antenna patterns (GSO / BSS earth stations)
+├── pfd_mask.py                 # [R] PFD mask read + interpolation (CSV / XML)
+├── mask_converter.py           # [T] PFD mask α/Δlon ↔ Az/El conversion
+├── mask_generator.py           # [T] parametric PFD mask generator (Part C: Az/El Option 2 + native α/Δlon Option 1)
+├── wcg_search.py               # [R] Worst-Case Geometry search (S.1503-4 §D.3)
+├── country_constrained_wcg.py  # [O] same §D.3.1 WCGA, ES restricted to country polygons (+ per-orbit RAAN sweep)
+├── epfd_calculator.py          # [R] EPFD↓ computation + statistics — per-step §D5.1.4.1 path AND the §D5.1.4.2 windowed track-duration path (sliding windows, per-window CCDF envelope, or_rescues_capped); MIN_DURATION picks which
+├── epfd_stream_accumulator.py  # [R] O(1)-memory streaming EPFD↓ accumulator
+├── srs_reader.py               # [R] SRS/ITU .mdb reader (pure-Python access-parser; also YAML SRS-equivalent)
+├── operating_params.py         # [R] §B3.3 non-GSO operating-parameter masks (MIN_EXCLUDE / MIN_ELEV / MAX_CO_FREQ / MIN_DURATION / MIN_ANGLE_AT_ES) + §B5.2 validation; read from the masks .mdb (f_mask='R' / mask_lnk3) or an uploaded XML — selects §D5.1.4.1 vs §D5.1.4.2 per band
+├── constellation_templates.py  # [T] parametric NGSO patterns (Walker, ring, train, Molniya, Tundra, IGSO, multi-shell)
+├── mdb_writer.py               # [T] write manual system → real JET4 .mdb pair (Java/Jackcess helper)
+├── exceptions.py               # [R] domain exceptions (NoValidGeometry, InvalidManualGeometry)
+├── article22_tables.py         # [R] ITU-R Article 22 EPFD↓ limits (Tables 22-1A..E)
+├── resolution76_tables.py      # [S] ITU-R Resolution 76 aggregate EPFD limits
+├── export_visualization.py     # [T] export results to CZML (CesiumJS viewer)
+├── orbit_tracks_parquet.py     # [T] segmented ECEF orbit tracks → Parquet (CZML)
+├── s1503_figure13_wcg_lon.py   # [R] S.1503-4 Figure 13 longitudinal WCG correction
+├── launcher_ui.py              # [T] legacy standalone HTTP launcher (unused by Streamlit)
 ├── __init__.py                 # pins NUMBA_THREADING_LAYER=workqueue (fork-safe)
 ├── data/                       # normative limit tables (JSON, tracked)
 │   ├── article22_limits.json
 │   └── resolution76_limits.json
-└── s1588_studies/              # Resolution 76 Studies 1–3 (multi-system aggregation)
+└── s1588_studies/              # [S] Resolution 76 Studies 1–3 (multi-system aggregation)
     ├── __init__.py             # public API re-exports (grid, convolution, percentiles, joint run)
     ├── runner.py               # fixed-geometry EPFD run (no WCG search)
     ├── single_pass.py          # tiled single-pass EPFD, shared propagation
@@ -856,7 +964,7 @@ src/                            # numerical engine (ITU-R S.1503-4), pure Python
     ├── convolution.py          # CCDF convolution for multi-system (Studies 1–2)
     ├── percentiles.py          # normative percentiles (10/1/0.1/0.01%) from CCDF
     ├── geometry.py             # ES/GSO point descriptor + grid generation
-    └── countries.py            # point-in-polygon country filter (GeoJSON)
+    └── countries.py            # point-in-polygon country filter (GeoJSON); also used by the territorial WCGA [O]
 
 streamlit_app/
 ├── app.py                  # entrypoint (sidebar label "SHARC-Orbit" via st.navigation)
@@ -1069,35 +1177,6 @@ on Results; the Runs **reload** restores the scenario.
 </details>
 
 ---
-
-## Troubleshooting
-
-<details>
-<summary>Symptom / cause / fix (install, run, engine)</summary>
-
-| Symptom | Cause | Fix |
-|---|---|---|
-| "0 notices detected" on Upload | unsupported/corrupt MDB, or `non_geo` absent | confirm the file is a valid SRS MDB |
-| Streamlit very slow to start | Numba cold-start JIT | First call always takes 5–10 s extra; subsequent calls fast |
-| Streamlit reads `/mnt/c` | repo in Windows filesystem | move to `~/projects/` inside WSL2 |
-| ImportError `from src.X` / `No module named src` | PYTHONPATH not set, or not run from the repository root | Linux/macOS/WSL2: `export PYTHONPATH="$(pwd)"`. Windows: `$env:PYTHONPATH = (Get-Location).Path` |
-| `No module named streamlit` / other import errors | venv missing the pinned deps | re-run `uv pip install --python .\.venv\Scripts\python.exe -r requirements.txt` (or the Linux equivalent) |
-| Run ends with "no valid geometry" | The WCG↓ search cleared no worst-case GSO geometry against the store criteria (min elevation ε₀, εGSO, exclusion angle α₀, PFD mask) under the current knobs — a legitimate outcome, not a crash | Relax the gating knobs named in the message (min elevation / exclusion angle), widen the geometry grid, or check the filing's band / mask |
-| Manual system "invalid manual geometry" | A manual earth-station / GSO coordinate is out of range | Enter valid earth-station lat/lon and a valid GSO longitude on the Manual system page |
-| Windows: `Remove-Item .venv` → "being used by another process" | Streamlit / a worker `python.exe` still holds files in `.venv` | Stop Streamlit (`Ctrl+C`), confirm with `Get-Process python`, then delete |
-| Manual system → "Register as filing" writes YAML instead of `.mdb` | No JDK with `jdk.compiler` on PATH (a JRE is not enough) | Install a full JDK ([§ 1](#windows)); the YAML+XML fallback is otherwise fully functional |
-| `winget` not recognized | App Installer is registered asynchronously after the first login — or, on Windows Server / Sandbox, is genuinely absent | Register it and reopen PowerShell: `Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe`. If it is truly absent, build a [portable WinGet](#winget-bootstrap) (no Administrator, no Microsoft Store needed). On Windows other than 10 / 11, also allow `aka.ms` and `download.microsoft.com` — see the [Restricted network](#firewall-allowlist) disclaimer |
-| `winget` worked, then stopped being recognized mid-install | a `PATH` refresh from the registry dropped the session-only portable entry | re-add it: `$env:PATH = "$env:LOCALAPPDATA\WinGetPortable\x64;" + $env:PATH` |
-| `git` / `gh` / `uv` not recognized (`CommandNotFoundException`) | `PATH` in this window is stale | re-run the last two lines of [§ 1a](#windows). Opening a new tab does **not** help: Windows Terminal tabs and the VS Code integrated terminal both inherit the environment of the app that is already running |
-| `repository not found` | GitHub CLI not signed in, or org SSO not authorized | `gh auth status`, then `gh auth login --hostname github.com --git-protocol https --web`. Org uses SSO: `gh auth refresh -h github.com` and authorize in the browser |
-| `Your local changes … would be overwritten` on pull | tracked files were edited locally | copy them aside or commit them on another branch, then pull again |
-| `Not possible to fast-forward` | local `main` has commits GitHub does not | `git switch -c backup-local-main`, then ask whoever maintains the clone. Never force with plain `git pull` or `reset --hard` |
-| `.venv` Python is not 3.12.3 | interpreter was upgraded or the venv was created with a different patch | Stop Streamlit first, then `Remove-Item -Recurse -Force .\.venv` and redo [§ 1c](#windows) |
-| Port 8501 busy | another Streamlit (or process) already bound that port | append `--server.port 8502` to the run command and open `http://localhost:8502` |
-| `Activate.ps1` blocked by ExecutionPolicy | activation is never needed | call `.venv\Scripts\python.exe` directly, or use the [start script](#optional-start-script) |
-| Dependency compile error mentioning C/C++ | a wheel is missing for this platform and pip tries to build from source | Install **Microsoft Visual C++ Build Tools** — only if the error explicitly asks for it |
-
-</details>
 
 ---
 

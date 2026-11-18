@@ -1,11 +1,19 @@
 # SHARC-Orbit — Tool architecture
 
-Technical architecture document for the SHARC-Orbit tool (Streamlit UI) for
-EPFD↓ simulation per ITU-R S.1503-4 and multi-system aggregation studies under
-Resolution 76.
+Technical architecture of SHARC-Orbit: the Streamlit UI and the numerical
+engine it wraps. The tool holds two kinds of calculation, and this document
+keeps them apart throughout:
 
-This document details modules, components, functionalities and the associated
-Python libraries — supporting continuous technical evaluation of the solution.
+- **Track A — single-entry.** The epfd↓ methodology of Recommendation
+  ITU-R S.1503-4 for one non-GSO system, checked against the single-entry
+  limits of RR Article 22. An implementation of an established Recommendation.
+- **Track B — aggregate studies.** Candidate methods to compute the aggregate
+  epfd↓ of several non-GSO systems for Resolution 76, under study in ITU-R
+  WP 4A. No adopted method exists yet, so nothing in Track B implements one.
+
+Section 2 says which code belongs to which track, the rules that keep them
+apart and the places where they still share code. The other sections detail
+modules, components, functionalities and the associated Python libraries.
 
 ---
 
@@ -20,17 +28,83 @@ Python libraries — supporting continuous technical evaluation of the solution.
 | **Reproducibility** | Every run writes `params.json` + deterministic artifacts to disk. |
 | **Engine reuse** | The numerical engine in `src/` is imported unchanged. |
 | **Local state** | SQLite (stdlib) + files. No Postgres, no MinIO. |
+| **Normative / study separation** | Track A (Recommendation ITU-R S.1503-4, single-entry) and Track B (Resolution 76 aggregate studies) are kept apart in code, artifacts and UI. Track B may build on Track A; Track A does not depend on Track B (§2). |
 
 ---
 
-## 2. Overview
+## 2. Normative scope: single-entry vs aggregate studies
+
+### 2.1 Two tracks
+
+| | Track A — Single-entry | Track B — Aggregate studies |
+|---|---|---|
+| **What it computes** | epfd↓ of one non-GSO system at its worst-case geometry, over time | Aggregate epfd↓ of several non-GSO systems, by one of four candidate methods |
+| **Normative basis** | Recommendation ITU-R S.1503-4 (epfd↓ parts of Annex 1); RR Article 22 single-entry limits (Tables 22-1A to 22-1E) | No adopted method. Methods under study in ITU-R WP 4A; the Resolution 76 aggregate limits are drawn as reference curves |
+| **How it may change** | Only to follow the Recommendation, fix a defect, or add an option outside the Recommendation that is off by default and labelled | Freely: methods are added, changed or retired as the studies progress (Method 5 was retired, §6.1) |
+| **Verdict** | §D7.1.3 Pass/Fail per Article 22 point (Table 17) and a §D7.3 summary report | None: the Results page draws the limit curves for reading, it does not grade |
+| **Reference results** | BR results databases of three single-entry cases (`docs/test_data/EPFDRESULTS_*.MDB`) | None exist |
+| **Engine entry point** | `src.main.run_wcg_downlink(config)` | `src/s1588_studies/` (`run_epfd_at_geometry`, grid engines, convolution, joint run) |
+| **Worker** | `s1503_worker.py`; `country_wcg_worker.py` for the territorial option | `s1588_worker.py` (`method_1` … `method_4`, and the single-entry ES×GSO grid) |
+| **Artifact `kind`** | `s1503`, `country_constrained_s1503` | `method_1` … `method_4`; `single` with `study_mode = single_grid` |
+
+Code that serves both tracks (UI shell, persistence, workers, Ray, plotting,
+exports) is **shared infrastructure** (§7, and the untagged parts of §8–§9). Tools that prepare inputs or give
+context (mask generator, manual systems, viewers, national occupancy) are
+**supporting tools**: they feed either track and belong to neither. Section 4
+tags every module and page with its track.
+
+### 2.2 Options outside the Recommendation on the Track A path
+
+The Track A defaults are the Recommendation. Departures are explicit options,
+off by default:
+
+| Option | Where it is recorded |
+|---|---|
+| Territorial WCGA (ES domain restricted to countries, per-orbit RAAN sweep) | `kind = country_constrained_s1503`, `wcg_source`, `country_constrained_wcg.json` (§5.3) |
+| Defined geometry (fixed ES/GSO point instead of the WCGA) | `params.json` only; see §2.4 |
+| `track_duration_mode` force / off, `emulate_s1503_2` / `strict_exclusion_zone`, `disable_gso_min_elevation`, `strict_max_co_freq_total`, `step20_or_rescues_capped`, an explicit `num_time_steps` | `sim_data.json` and the §D7.3 report header (§5.1, *Non-normative switches*) |
+
+### 2.3 Rules that keep the tracks apart
+
+1. **Dependency direction.** Track B may import Track A (it reuses the engine
+   inputs, the time simulation and the accumulator). Track A must not need
+   Track B to run the Recommendation. §2.4 lists where this is not yet true.
+2. **Changes to Track A** cite the S.1503-4 clause they implement or fix, keep
+   the default behaviour equal to the Recommendation, and keep the single-entry
+   regression suites passing. A departure goes behind an option that defaults
+   to the Recommendation and is recorded in the artifact (§2.2).
+3. **Track B results are labelled as studies**: the method is recorded in the
+   artifact, no compliance verdict is computed, and the Resolution 76 curves are
+   shown as reference.
+4. **Shared infrastructure does not change Track A numbers.** Distribution is
+   parity-preserving (§7.7): the same work units and merges run with or without
+   Ray.
+
+### 2.4 Where the separation is not complete
+
+These couplings exist today. None changes a Track A result, but each blurs the
+boundary and is a candidate for a later refactor:
+
+| Coupling | Effect | Possible follow-up |
+|---|---|---|
+| `src/country_constrained_wcg.py` imports `src/s1588_studies/countries.py` at module load; `src/wcg_search.py` imports it lazily, only when a country restriction is active | The territorial option (Track A path) depends on a module of the Track B package. The global WCGA does not load it | Move the country filter to a neutral module (for example `src/geo/countries.py`) and re-export it from `s1588_studies` |
+| `run_epfd_simulation` and `_finalize_epfd_after_max_co_freq` (`src/epfd_calculator.py`) accept the Method 3 parameters (`system_id_per_sat`, per-system MAX_CO_FREQ / ε₀ / α₀ / Step 21 angle) | Joint-simulation logic lives inside the Track A time simulation. A single-entry run passes `None` and never enters those branches | Keep, with the per-system tests as guard, or move the partitioning into a joint-run wrapper in `s1588_studies` |
+| The Single-entry page's **ES×GSO grid** runs through `s1588_worker` (`method_2`, `study_mode = single_grid`) and the `s1588_studies` grid engines | A Track B study is launched from the Track A page and stored with `kind = single` | Label it as a study in Runs/Results, or move it to the Aggregate page (§6.4) |
+| `s1503_worker` reports the normative percentiles with `s1588_studies.percentiles.extract_percentiles` | A Track A artifact field is computed by a Track B helper. The Pass/Fail verdict does not use it | Move the percentile helper next to the accumulator |
+| `s1503_worker` attaches the Resolution 76 limits to single-entry artifacts | Display only, so the Results page can draw both curves; not used in the verdict | None needed; keep it documented |
+| A defined geometry is saved only in `params.json`, not in `sim_data.json` or the §D7.3 report header | A run at a fixed geometry is not marked as outside the Recommendation in its report | Add it to the recorded non-normative switches |
+
+---
+
+## 3. Overview
 
 ```mermaid
 flowchart TB
     Browser["Browser (loopback localhost)<br>HTML + CSS rendered by Streamlit"]
     UI["Streamlit server (Python)<br>streamlit_app/app.py — sidebar SHARC-Orbit<br>pages/ + lib/ helpers"]
-    Engine["src/ numerical engine<br>epfd_calculator · wcg_search<br>s1588_studies · srs_reader<br>pfd_mask · antenna<br>article22_tables · resolution76"]
-    Workers["Worker scripts<br>streamlit_app/lib/job_runners/<br>s1503_worker.py · country_wcg_worker.py · s1588_worker.py"]
+    Engine["src/ — Track A engine (S.1503-4)<br>main · wcg_search · epfd_calculator<br>srs_reader · pfd_mask · antenna<br>article22_tables"]
+    Studies["src/s1588_studies/ — Track B studies<br>grid · convolution · joint run<br>resolution76_tables"]
+    Workers["Worker scripts<br>streamlit_app/lib/job_runners/<br>A: s1503_worker · country_wcg_worker<br>B: s1588_worker"]
     DB[("SQLite<br>data/sharc_orbit.db")]
     FS[("Filesystem<br>data/uploads/<br>data/runs/<br>data/exports/")]
 
@@ -38,6 +112,8 @@ flowchart TB
     UI -->|Python imports| Engine
     UI -->|subprocess<br>long runs| Workers
     Workers -->|imports| Engine
+    Workers -->|imports| Studies
+    Studies -->|reuses| Engine
     UI <-->|read/write| DB
     UI <-->|read/write| FS
     Workers -->|writes artifacts| FS
@@ -47,20 +123,22 @@ flowchart TB
     classDef worker fill:#0e1a2c,stroke:#fbbf24,color:#e6eaf2
     classDef store fill:#060912,stroke:#94a3b8,color:#cbd5e0
     class Browser,UI ui
-    class Engine engine
+    class Engine,Studies engine
     class Workers worker
     class DB,FS store
 ```
 
 The Streamlit UI is the **only presentation layer**. The engine is the **only
-compute layer**. Each long simulation is launched via `subprocess` to isolate
-memory/faults and enable progress streaming through the log.
+compute layer**: the Track A engine runs the Recommendation, and the Track B
+studies package builds on it, never the other way round (§2.3). Each long
+simulation is launched via `subprocess` to isolate memory/faults and enable
+progress streaming through the log.
 
 ---
 
-## 3. Module organization
+## 4. Module organization
 
-### 3.1 SHARC-Orbit repository root
+### 4.1 SHARC-Orbit repository root
 
 ```
 SHARC-Orbit/
@@ -70,14 +148,14 @@ SHARC-Orbit/
 ├── requirements.txt          # the pinned dependency list — there is NO root pyproject.toml
 ├── config.example.yaml       # example engine config for the CLI entrypoints
 ├── .gitignore
-├── src/                      # numerical engine (ITU-R S.1503-4 / Resolution 76)
+├── src/                      # numerical engine: Track A core (S.1503-4) + Track B studies (src/s1588_studies/)
 ├── streamlit_app/            # Python UI (Streamlit) — entrypoint; the test suite lives here
 ├── tools/jackcess/           # Java/Jackcess helper shelled out by src/mdb_writer.py
 ├── visualization/data/       # countries.geojson (country filter + territorial WCGA)
 └── docs/                     # ITU recommendations, SRS schema notes, test fixtures
 ```
 
-### 3.2 Numerical engine — `src/`
+### 4.2 Numerical engine — `src/`
 
 Inherited from the parent project and still the only compute layer. SHARC-Orbit
 extends it — mask generation, manual/parametric systems and the Jackcess MDB
@@ -85,14 +163,41 @@ writer, §B3.3 operating parameters, the territorial WCGA and the windowed
 track-duration EPFD path. Existing entry points stay backward-compatible: new
 behaviour arrives as optional keyword arguments, never as a changed signature.
 
+The tables below group the modules by track (§2).
+
+**Track A — single-entry core (Recommendation ITU-R S.1503-4)**
+
 | Module | Responsibility |
 |---|---|
-| `src/epfd_calculator.py` | Temporal EPFD↓ simulation (S.1503-4 §D.5/D.7) with a streaming histogram — **and** the §D5.1.3/§D5.1.4.2 windowed track-duration path (`run_epfd_simulation_windowed`): one single-pass timeline over `[0, N_TotalSteps)`, per-window CCDFs, worst-window envelope, `window_diagnostics`, and the `or_rescues_capped` reading of the printed Step 20 |
-| `src/epfd_stream_accumulator.py` | Streaming EPFD↓ accumulator behind the above — 0.1 dB histogram (§D7.1.1) weighted by step duration, diagnostic aggregates, decimated time trace. Picklable, so a multiprocessing / Ray worker returns kilobytes instead of megabytes |
+| `src/main.py` | Orchestrator `run_wcg_downlink(config)` — main entrypoint; config loaders `load_from_srs` (filings) / `load_from_manual` (parametric NGSO, R3/R4); raises `NoValidGeometry` when the WCG search finds no store-criteria geometry (never returns an all-`None` tuple) |
 | `src/wcg_search.py` | WCGA — Worst Case Geometry Algorithm (§D.3.1) |
-| `src/country_constrained_wcg.py` | The same §D.3.1 WCGA with the ES domain restricted to selected country polygons, plus a per-orbit RAAN (Ω) sweep — automatically OFF for repeating ground tracks (§D4.6.1 `f_stn_keep` + `rpt_period`), ON otherwise. `resolve_country_raan_sweep`, `country_constrained_wcga` |
+| `src/s1503_figure13_wcg_lon.py` | §D.3 / Figure 13 post-WCGA longitudinal adjustment — moves the ES/GSO pair to where the dominant satellite really crosses the target latitude under the full §D6.3 model, preserving the WCGA's relative geometry (toggle `s1503_figure13`, default on; skipped for a defined geometry) |
 | `src/geometry.py` | Core WCG/EPFD geometry (§D.3.1.2 / §D.6.4) — α via the GSO-arc sweep, X angle, off-axis φ, elevation, angular velocity, ΔLong; numba batch kernels with a pure-NumPy fallback |
+| `src/epfd_calculator.py` | Temporal EPFD↓ simulation (S.1503-4 §D.5/D.7) with a streaming histogram — **and** the §D5.1.3/§D5.1.4.2 windowed track-duration path (`run_epfd_simulation_windowed`): one single-pass timeline over `[0, N_TotalSteps)`, per-window CCDFs, worst-window envelope, `window_diagnostics`, and the `or_rescues_capped` reading of the printed Step 20. Also accepts the Track B Method 3 multi-system parameters, inert in single-entry (§2.4) |
+| `src/epfd_stream_accumulator.py` | Streaming EPFD↓ accumulator behind the above — 0.1 dB histogram (§D7.1.1) weighted by step duration, diagnostic aggregates, decimated time trace. Picklable, so a multiprocessing / Ray worker returns kilobytes instead of megabytes |
+| `src/time_step.py` | Normative resolution §D.4.2/§D.4.7 (dual time step) + the §D5.1.3 window parameters (`compute_track_duration_windows` → `TrackDurationWindows`) |
 | `src/operating_params.py` | S.1503-4 §B3.3 non-GSO operating-parameter sets — parses `<non_gso_operating_parameters>` (MIN_DURATION, MAX_CO_FREQ, MIN_EXCLUDE, MIN_ELEV, MIN_ANGLE_AT_ES), one set per frequency range and resolved by frequency containment, read from the masks DB as zipped XML blobs (`f_mask='R'` via `mask_lnk3`) or from loose XML files. §B5.2 validation included. `load_from_paths`, `load_from_mask_mdb`, `validate_set`, `to_engine_config` |
+| `src/srs_reader.py` | SRS `.mdb` reader (notices, masks, `mask_lnk1`) |
+| `src/pfd_mask.py` | `PFDMask`, `PFDMaskXML`, `PFDMaskMulti` (multi-mask per satellite) |
+| `src/antenna.py` | `ITURS1428Antenna`, `ITUBO1443Antenna`, factory `create_gso_es_antenna` |
+| `src/orbit_propagator.py` | Keplerian propagation (optional J2) |
+| `src/coordinates.py` | LLA/ECEF/ECI conversions |
+| `src/constants.py` | S.1503-4 Table 2 / §A2.2 constants + WGS-84 extras |
+| `src/article22_tables.py` | RR Article 22 tables (single-entry limits) |
+| `src/exceptions.py` | Domain exceptions — `NoValidGeometry` (WCG search completed but no geometry met the store criteria; carries actionable `diagnostics`) and `InvalidManualGeometry` (out-of-range manual ES/GSO coordinates) |
+| `src/data/` | The normative limit points behind the two table modules — `article22_limits.json`, `resolution76_limits.json` (`article22_limits.json` serves Track A, `resolution76_limits.json` Track B) |
+| `src/__init__.py` | **Pins `NUMBA_THREADING_LAYER=workqueue` before any numba import** — required because the engine forks a `multiprocessing.Pool`. Do not remove |
+
+**Track A — option outside the Recommendation**
+
+| Module | Responsibility |
+|---|---|
+| `src/country_constrained_wcg.py` | The same §D.3.1 WCGA with the ES domain restricted to selected country polygons, plus a per-orbit RAAN (Ω) sweep — automatically OFF for repeating ground tracks (§D4.6.1 `f_stn_keep` + `rpt_period`), ON otherwise. `resolve_country_raan_sweep`, `country_constrained_wcga` |
+
+**Track B — aggregate studies (Resolution 76)**
+
+| Module | Responsibility |
+|---|---|
 | `src/s1588_studies/` | Aggregation studies (convolution, joint, grid) |
 | `src/s1588_studies/convolution.py` | PMF convolution (CCDF↔PMF round-trip) |
 | `src/s1588_studies/multi_system.py` | Joint simulation (Method 2B) |
@@ -101,29 +206,21 @@ behaviour arrives as optional keyword arguments, never as a changed signature.
 | `src/s1588_studies/runner.py` | `run_epfd_at_geometry` — EPFD at a fixed `GeometryPoint` instead of a `WCGResult` (Studies 2/3) |
 | `src/s1588_studies/single_pass.py` | Loop-inverted tiled grid engine — propagate once per time step, evaluate every point of the tile; memory bounded by `tile_size` |
 | `src/s1588_studies/vectorized_kernel.py` | Tier-2 `[M_points × N_sats]` vectorized kernel — α via an njit sweep; S.1428 only (no BO.1443 planar) |
-| `src/s1588_studies/countries.py` | Point-in-polygon country filter over the grid (`visualization/data/countries.geojson`); also feeds the territorial WCGA pickers |
-| `src/srs_reader.py` | SRS `.mdb` reader (notices, masks, `mask_lnk1`) |
-| `src/pfd_mask.py` | `PFDMask`, `PFDMaskXML`, `PFDMaskMulti` (multi-mask per satellite) |
-| `src/antenna.py` | `ITURS1428Antenna`, `ITUBO1443Antenna`, factory `create_gso_es_antenna` |
-| `src/orbit_propagator.py` | Keplerian propagation (optional J2) |
-| `src/article22_tables.py` | RR Article 22 tables (single-entry limits) |
+| `src/s1588_studies/countries.py` | Point-in-polygon country filter over the grid (`visualization/data/countries.geojson`); also feeds the territorial WCGA pickers (Track A option, §2.4) |
 | `src/resolution76_tables.py` | Resolution 76 tables (aggregate limits) |
-| `src/main.py` | Orchestrator `run_wcg_downlink(config)` — main entrypoint; config loaders `load_from_srs` (filings) / `load_from_manual` (parametric NGSO, R3/R4); raises `NoValidGeometry` when the WCG search finds no store-criteria geometry (never returns an all-`None` tuple) |
-| `src/coordinates.py` | LLA/ECEF/ECI conversions |
-| `src/time_step.py` | Normative resolution §D.4.2/§D.4.7 (dual time step) + the §D5.1.3 window parameters (`compute_track_duration_windows` → `TrackDurationWindows`) |
-| `src/constants.py` | S.1503-4 Table 2 / §A2.2 constants + WGS-84 extras |
-| `src/s1503_figure13_wcg_lon.py` | §D.3 / Figure 13 post-WCGA longitudinal adjustment — moves the ES/GSO pair to where the dominant satellite really crosses the target latitude under the full §D6.3 model, preserving the WCGA's relative geometry (toggle `s1503_figure13`, default on; skipped for a defined geometry) |
-| `src/export_visualization.py` · `src/orbit_tracks_parquet.py` | CZML export for the Cesium viewer and segmented ECEF orbit tracks in Parquet |
-| `src/data/` | The normative limit points behind the two table modules — `article22_limits.json`, `resolution76_limits.json` |
-| `src/__init__.py` | **Pins `NUMBA_THREADING_LAYER=workqueue` before any numba import** — required because the engine forks a `multiprocessing.Pool`. Do not remove |
-| `src/launcher_ui.py` | Legacy standalone HTTP launcher — unused by Streamlit, kept only for the CLI |
-| `src/exceptions.py` | Domain exceptions — `NoValidGeometry` (WCG search completed but no geometry met the store criteria; carries actionable `diagnostics`) and `InvalidManualGeometry` (out-of-range manual ES/GSO coordinates) |
+
+**Supporting tools**
+
+| Module | Responsibility |
+|---|---|
 | `src/mask_generator.py` | Parametric PFD-mask generator (Part C) — `BeamSpec`/`MaskGenParams`, `generate_pfd_mask_azel` (Option 2), `generate_pfd_mask_alpha_dlon` (native Option 1), `write_pfd_mask_xml` (§C4.2 Table 5) |
 | `src/mask_converter.py` | Az/el ↔ α/ΔLong mask geometry (§D6.4.4) — batch helpers reused by the generator; carries the signed-α southern-hemisphere fix (§D6.4.4.3) |
 | `src/constellation_templates.py` | Constellation-pattern generators (Walker delta/star, equatorial ring, train, Molniya, tundra, IGSO, multi-shell) + sun-synchronous / repeat-ground-track helpers for manual entry |
 | `src/mdb_writer.py` | Cross-platform JET4 MDB writer — a manual system → real `<base>_SRS.mdb` + `<base>_Mask.mdb` pair via a Java/Jackcess shell-out (`tools/jackcess/`); `availability()`/`is_available()` gate on a JRE with the `jdk.compiler` module |
+| `src/export_visualization.py` · `src/orbit_tracks_parquet.py` | CZML export for the Cesium viewer and segmented ECEF orbit tracks in Parquet |
+| `src/launcher_ui.py` | Legacy standalone HTTP launcher — unused by Streamlit, kept only for the CLI |
 
-### 3.3 Streamlit UI — `streamlit_app/`
+### 4.3 Streamlit UI — `streamlit_app/`
 
 ```
 streamlit_app/
@@ -176,9 +273,9 @@ streamlit_app/
 │   ├── occupancy.py          # national licensed-station + ITU SNS/IFIC catalogue index; cache under data/br_occupancy/
 │   └── job_runners/
 │       ├── __init__.py       # worker contract — params JSON as argv[1], PROGRESS:<float> on stdout, artifacts under params['result_path']
-│       ├── s1503_worker.py   # single-system worker
-│       ├── country_wcg_worker.py # territorial single-entry worker — same pipeline, WCGA ES domain ⊂ country polygons, auto per-orbit RAAN sweep
-│       └── s1588_worker.py   # multi-system worker (method_1..4)
+│       ├── s1503_worker.py   # [Track A] single-system worker (S.1503-4)
+│       ├── country_wcg_worker.py # [Track A option] territorial single-entry worker — same pipeline, WCGA ES domain ⊂ country polygons, auto per-orbit RAAN sweep
+│       └── s1588_worker.py   # [Track B] multi-system worker (method_1..4) + single-entry ES×GSO grid study
 ├── __init__.py               # package marker — what makes `python -m streamlit_app.lib.job_runners.*` work
 ├── pyproject.toml            # packaging stub (sharc-orbit-streamlit) — NOT the install path; its deps omit ray and access-parser
 ├── static/topojson/          # vendored world_110m.json — keeps the Plotly globe fully offline
@@ -188,27 +285,27 @@ streamlit_app/
 └── .streamlit/config.toml    # theme, server settings
 ```
 
-### 3.4 Pages (UI components)
+### 4.4 Pages (UI components)
 
-| Page | Functionality |
-|---|---|
-| Home | Landing, engine status pill |
-| Cluster | Ray runtime config (4-state machine) + head/worker control + bind-IP picker (VPN / LAN / auto) |
-| Upload | Register SRS `.mdb` + notice/mask detection (mdb-only) |
-| Uploads | List filings + systems; **per-system orbital parameters** (planes, alt, e, i, RAAN, period) + **operating frequency bands** (masks + groups); *View mask* buttons → Mask Viewer; bulk delete / re-scan |
-| Mask Viewer | Interactive PFD mask visualiser — metadata header, real-degree A/B sliders, 2D heatmap (uniform vs proportional), slice line plot, point-wise PFD calculator |
-| Single-entry | S.1503-4 form (WCGA + EPFD↓); retractable WCG search / Defined geometry / Time step / **Orbital dynamics** (station keeping `Wdelta`, artificial precession, precession-from-MDB) sections. Geometry source is WCGA, a defined ES/GSO point, or an ES×GSO grid. Adds the **territorial WCGA** (country multiselect + per-orbit RAAN sweep auto/on/off → `country_wcg_worker`) and the **§B3.3 operating parameters** panel that selects §D5.1.4.1 vs §D5.1.4.2 per band |
-| Aggregate | Multi-system form (4 methods) + per-method panel; same WCG / Time step / **Orbital dynamics** sections (per filing) |
-| Launcher | Multi-method campaign — mirrors all Aggregate options; persisted form |
-| Runs | Row-per-run table; per-row Results/Status; **delete actions behind a confirmation modal**; `finished_at (BRT)` + `duration` |
-| Status | Progress + log streaming + cancel; **live host CPU%/mem% + per-worker utilisation** (while running) |
-| Results | CCDF + percentiles + Art.22 / Res.76 limits + 3D globe; **upload external results `.mdb` to overlay reference CCDF curves** |
-| Campaign | Aggregated dashboard + XLSX export |
-| Help | In-app manual + **guided tour launcher** (`lib/tour.py`) |
-| Constellation | 3D globe of the non-GSO constellation — `t=0` ECEF snapshot rendered inline via Plotly; filter by Article 22 scenario (**emitters-in-band** vs all) with per-satellite emission flags from `grp ⋈ mask_lnk1`; colour by **emitter status** or **orbital plane**; per-scenario metrics (N_total, emitters, planes, altitude, inclination, e). Built live from the SRS `.mdb` — **no run required** |
-| Manual system | Define an NGSO system with no SRS filing — pick a constellation template (Walker, ring, train, Molniya, tundra, IGSO, multi-shell), edit the generated plane list (RAAN/ω/per-sat phases), preview on the 3D globe, attach a standalone PFD-mask XML, and either launch an EPFD↓ run directly or **register it as a filing** (real JET4 `_SRS.mdb`/`_Mask.mdb` pair via Jackcess, or a YAML+XML fallback) |
-| National occupancy | Frequency-occupancy survey for one country — a national licensed catalogue (uploaded, or fetched where an administration publishes one) plus any number of registered ITU filing catalogues (complete `SRS.mdb` from a BR IFIC ISO, or an uploaded `.mdb`). A licensed-station table is uploaded; no administration is built in. The public weekly `ificXXXX.mdb` is not a source. Filters by source, country, orbit and letter band; renders shared-axis occupancy strips with a common-overlap row |
-| Mask generator | Build a PFD mask from beam parameters (`pfd_i = P_i + G_i(θ) − 10log10(4πd²)` per cell, §C2.3.1, summed over the N_co strongest beams) in Option 1 (α×ΔLong) or Option 2 (az×el), with GSO-arc mitigation (beam-off / α-cutoff) and an operating-latitude band; preview + export round-trippable §C4.2 XML usable directly as a Manual-System mask |
+| Page | Track | Functionality |
+|---|---|---|
+| Home | shared | Landing, engine status pill |
+| Cluster | shared | Ray runtime config (4-state machine) + head/worker control + bind-IP picker (VPN / LAN / auto) |
+| Upload | shared | Register SRS `.mdb` + notice/mask detection (mdb-only) |
+| Uploads | shared | List filings + systems; **per-system orbital parameters** (planes, alt, e, i, RAAN, period) + **operating frequency bands** (masks + groups); *View mask* buttons → Mask Viewer; bulk delete / re-scan |
+| Mask Viewer | tool | Interactive PFD mask visualiser — metadata header, real-degree A/B sliders, 2D heatmap (uniform vs proportional), slice line plot, point-wise PFD calculator |
+| Single-entry | A (WCGA); A option (defined geometry, territorial); B (ES×GSO grid) | S.1503-4 form (WCGA + EPFD↓); retractable WCG search / Defined geometry / Time step / **Orbital dynamics** (station keeping `Wdelta`, artificial precession, precession-from-MDB) sections. Geometry source is WCGA, a defined ES/GSO point, or an ES×GSO grid. Adds the **territorial WCGA** (country multiselect + per-orbit RAAN sweep auto/on/off → `country_wcg_worker`) and the **§B3.3 operating parameters** panel that selects §D5.1.4.1 vs §D5.1.4.2 per band |
+| Aggregate | B | Multi-system form (4 methods) + per-method panel; same WCG / Time step / **Orbital dynamics** sections (per filing) |
+| Launcher | B | Multi-method campaign — mirrors all Aggregate options; persisted form |
+| Runs | shared | Row-per-run table; per-row Results/Status; **delete actions behind a confirmation modal**; `finished_at (BRT)` + `duration` |
+| Status | shared | Progress + log streaming + cancel; **live host CPU%/mem% + per-worker utilisation** (while running) |
+| Results | shared (verdict for A only) | CCDF + percentiles + Art.22 / Res.76 limits + 3D globe; **upload external results `.mdb` to overlay reference CCDF curves** |
+| Campaign | B | Aggregated dashboard + XLSX export |
+| Help | shared | In-app manual + **guided tour launcher** (`lib/tour.py`) |
+| Constellation | tool | 3D globe of the non-GSO constellation — `t=0` ECEF snapshot rendered inline via Plotly; filter by Article 22 scenario (**emitters-in-band** vs all) with per-satellite emission flags from `grp ⋈ mask_lnk1`; colour by **emitter status** or **orbital plane**; per-scenario metrics (N_total, emitters, planes, altitude, inclination, e). Built live from the SRS `.mdb` — **no run required** |
+| Manual system | tool | Define an NGSO system with no SRS filing — pick a constellation template (Walker, ring, train, Molniya, tundra, IGSO, multi-shell), edit the generated plane list (RAAN/ω/per-sat phases), preview on the 3D globe, attach a standalone PFD-mask XML, and either launch an EPFD↓ run directly or **register it as a filing** (real JET4 `_SRS.mdb`/`_Mask.mdb` pair via Jackcess, or a YAML+XML fallback) |
+| National occupancy | tool | Frequency-occupancy survey for one country — a national licensed catalogue (uploaded, or fetched where an administration publishes one) plus any number of registered ITU filing catalogues (complete `SRS.mdb` from a BR IFIC ISO, or an uploaded `.mdb`). A licensed-station table is uploaded; no administration is built in. The public weekly `ificXXXX.mdb` is not a source. Filters by source, country, orbit and letter band; renders shared-axis occupancy strips with a common-overlap row |
+| Mask generator | tool | Build a PFD mask from beam parameters (`pfd_i = P_i + G_i(θ) − 10log10(4πd²)` per cell, §C2.3.1, summed over the N_co strongest beams) in Option 1 (α×ΔLong) or Option 2 (az×el), with GSO-arc mitigation (beam-off / α-cutoff) and an operating-latitude band; preview + export round-trippable §C4.2 XML usable directly as a Manual-System mask |
 
 Each workflow page also gets a collapsed `Help on this page` expander
 fed by `lib/manual.py` snippets — keeps quick context one click away
@@ -216,21 +313,23 @@ from the title.
 
 ---
 
-## 4. Simulation methods
+## 5. Track A — Single-entry: Recommendation ITU-R S.1503-4
 
-The tool exposes two top-level simulation modes:
+Track A implements the epfd↓ part of Recommendation ITU-R S.1503-4 for one
+non-GSO system and checks it against the single-entry limits of RR Article 22.
+Its default behaviour is the Recommendation; every departure is an explicit
+option, off by default (§2.2).
 
-- **Single-entry** (one system) — ITU-R S.1503-4 reference flow
-- **Aggregate** (≥ 2 systems) — four alternative aggregation methods (methods
-  under study, **not necessarily tied to a single ITU-R recommendation**)
+The Single-entry page dispatches by geometry source:
 
-Single-entry is one *mode* but three *dispatches*, chosen by the geometry
-source picked on the page: `launcher.launch_s1503` (WCGA, optionally
-territorial via `launcher.launch_country_wcg` and a dedicated worker) and
-`launcher.launch_s1588(method="method_2", kind="single")` for the ES×GSO grid
-study.
+| Geometry source | Dispatch | Status |
+|---|---|---|
+| WCGA (§D.3.1) | `launcher.launch_s1503` → `s1503_worker` → `src.main.run_wcg_downlink` | Recommendation |
+| Defined geometry (one fixed ES/GSO point) | same path, `wcg_search.manual_wcg` in the config | Option outside the Recommendation, to reproduce a published or reference run |
+| Territorial WCGA | `launcher.launch_country_wcg` → `country_wcg_worker` (wraps `s1503_worker._run`) | Option outside the Recommendation (§5.3) |
+| ES×GSO grid | `launcher.launch_s1588(method="method_2", kind="single")` → `s1588_worker` | Track B study (§6.4) |
 
-### 4.1 Single-entry — ITU-R S.1503-4
+### 5.1 Normative flow
 
 **Goal:** characterize the EPFD↓ from one NGSO system as seen by the geostationary
 ES at the worst-case geometry (WCG), and check compliance with RR Article 22
@@ -297,7 +396,7 @@ frequency; a set that cannot be resolved is recorded under
    user. It is switched off automatically when the track-duration variant runs.
 7. CCDF built by the streaming accumulator (0.1 dB bins weighted by the real
    duration of each interval). Memory cost < 1 MB regardless of N **on the
-   standard §D5.1.4.1 path** — see §4.1.1 for the windowed path's very different
+   standard §D5.1.4.1 path** — see §5.2 for the windowed path's very different
    memory profile.
 8. **Compliance (§D7.1.3).** The per-row verdict is the Step 4-5 *probability*
    test: pass iff Py ≤ Pi, where Py is the simulated percentage of time the epfd
@@ -305,7 +404,7 @@ frequency; a set that cannot be resolved is recorded under
    passes only if J_max < J_100 strictly. **The dB margin is reported but is not
    the criterion**: at the Pi = 0 and Pi = 100 rows a positive margin and a FAIL
    can coexist. One row per Article 22 specification point is written to the
-   artifact as `table17` (§D7.3.2, see §6.10). The applicable table
+   artifact as `table17` (§D7.3.2, see §9.10). The applicable table
    (22-1A … 22-1E) is auto-selected by frequency, service and antenna.
 
 **WCG-empty outcome (contract):** if the WCGA store criteria (minimum
@@ -313,7 +412,7 @@ elevation ε₀, GSO-arc elevation εGSO, exclusion angle α₀, PFD mask) are n
 satisfied, `run_wcg_downlink` **raises `NoValidGeometry`** (carrying a
 `diagnostics` dict of the gating knobs) rather than returning an all-`None`
 tuple — a legitimate result, not a crash. The worker catches it and writes a
-completed `compliance: "no_geometry"` artifact (§6.2). Out-of-range manual
+completed `compliance: "no_geometry"` artifact (§9.2). Out-of-range manual
 ES/GSO coordinates raise `InvalidManualGeometry` instead.
 
 **Output (artifact `sim_data.json`):**
@@ -335,7 +434,7 @@ ES/GSO coordinates raise `InvalidManualGeometry` instead.
   "max_epfd_dbw_m2_40khz": -161.5,
   "percentiles": {"10.0%": ..., "1.0%": ..., "0.1%": ..., "0.01%": ...},
   "n_satellites": N,           // after the emitter band filter, when enabled
-  "table17": [...],            // §D7.3.2 — the normative per-point verdict (§6.10)
+  "table17": [...],            // §D7.3.2 — the normative per-point verdict (§9.10)
   "compliance_detail": {worst_margin_dB, worst_limit_dBW, worst_percentage},
   "article22":   {limits[[epfd_db, pct], ...], rr_reference, ...},
   "resolution76":{limits[[epfd_db, pct], ...], rr_reference, ...},
@@ -363,7 +462,7 @@ The Single-entry method **does not** spawn additional simulations: the
 `PHASE 3B — Static ES` legacy stage is **disabled** by default
 (`simulation.run_static_es = False` set by the worker).
 
-#### 4.1.1 Track-duration variant (§D5.1.3 / §D5.1.4.2)
+### 5.2 Track-duration variant (§D5.1.3 / §D5.1.4.2)
 
 **The selection between §D5.1.4.1 and §D5.1.4.2 is data-driven, never a user
 choice.** A notice takes the variant when MIN_DURATION is non-zero at any
@@ -411,7 +510,11 @@ branch only satellites already on the MAX_CO_FREQ list, so a satellite that met
 α₀/ε₀ but lost the ranking still contributes through the gain branch. The
 narrow reading survives as a study switch.
 
-#### 4.1.2 Territorial WCGA (country-constrained ES domain)
+### 5.3 Territorial WCGA (option outside the Recommendation)
+
+S.1503-4 searches the worst-case geometry over the whole Earth. Restricting the
+earth-station domain to some countries answers a national question and is
+therefore outside the Recommendation; the artifact records it (§2.2).
 
 `src/country_constrained_wcg.py` restricts the WCGA's earth-station domain to
 selected country polygons (`visualization/data/countries.geojson`) through the
@@ -431,7 +534,79 @@ which wraps the same pipeline and writes `country_constrained_wcg.json` beside
 the usual artifacts, plus `kind: "country_constrained_s1503"`, `wcg_source` and
 `country_wcg_alignment` inside `sim_data.json` / `summary.json`.
 
-### 4.2 Aggregate — Methods 1 to 4 (under study)
+### 5.4 Article 22 normative scenario selection
+
+EPFD↓ compliance is judged against an **Article 22** limit curve whose
+shape depends on **service** (FSS/BSS), **frequency**, **ES antenna
+diameter** and **reference bandwidth**. A filing's PFD band may intersect
+several normative tables (22-1A…22-1E), so the applicable scenario is not
+unique. The UI exposes the choice as a tree, built from
+`list_article22_downlink_possibilities_for_masks`.
+
+- **Shared helper** — `lib/art22_ui.py`:
+  - `system_bands(srs, ntc)` — a filing's **downlink (PFD) bands**, grouping
+    masks that share a `(freq_min, freq_max)`;
+  - `merge_intervals` / `intersect_sets` — interval algebra over bands;
+  - `art22_tree_for_bands(intervals)` — calls the engine
+    `list_article22_downlink_possibilities_for_masks` to expand the tree
+    **EPFD↓ → service → frequency run → option** (ES antenna · ref BW ·
+    pattern · limit curve), one leaf per normative combination.
+- **Where it appears** (the tree is shared; only Track A turns the leaf into a verdict):
+  - **Single-entry** — tree over the system's own PFD bands; the chosen
+    leaf also **pins the PFD `mask_id`** (the band to simulate).
+  - **Aggregate / Launcher** — tree over the **common** downlink band
+    (intersection across selected systems); the leaf is one shared limit
+    config for the whole aggregate / every campaign method, and does **not**
+    pin a mask (each filing keeps its own).
+- **What a leaf overrides**: `service`, `es_antenna_diameter_m`,
+  `reference_bandwidth_khz`, `simulation_frequency_ghz` (and `mask_id` for
+  single-entry). These flow to the worker, which sets them on the cfg before
+  `apply_article22_limits_to_config` resolves the exact table row. The
+  Service / ES-antenna form widgets mirror the leaf so the run is visible
+  before launch. Time steps, WCGA settings, geometry and orbital dynamics are
+  untouched. The pinned **frequency run is not inert**, though: it drives
+  mask / `grp` resolution (so ε₀ can come from a different `grp.elev_min`) and
+  the Table 8 εGSO defaults, and `load_from_srs` resolves the §B3.3
+  operating-parameter set by frequency containment — a resolved set supersedes
+  ε₀ (`min_elevation_deg`), α₀ (`alpha0_deg`), MAX_CO_FREQ, MIN_ANGLE_AT_ES and
+  MIN_DURATION, the last of which selects §D5.1.4.1 vs §D5.1.4.2. Changing the
+  leaf can therefore change ε₀, α₀ and the satellite-selection algorithm itself.
+  Left on **Auto**, the engine auto-resolves per filing as before.
+- **PFD mask resolution precedence** (engine, `load_from_srs`): when no
+  `mask_id` is explicitly chosen, the single-mask case resolves it from
+  **`mask_lnk1` precedence** (`emi_rcp=E` → lowest `grp_id` → lowest
+  `seq_no`; wildcard `orb -1` first), falling back to the first declared PFD
+  only when the filing has no `mask_lnk1` assignment. An explicit choice
+  (Article 22 leaf, or a system registered with a specific mask) always
+  wins. Multi-mask filings (distinct masks per orbit/satellite via
+  `mask_lnk1`) use `PFDMaskMulti` — each satellite contributes with its own
+  mask in both WCGA and the EPFD↓ accumulation.
+  When a frequency run is pinned — which an Article 22 leaf always does —
+  resolution is **frequency-first**: the precedence candidates are filtered to
+  masks whose declared band contains that frequency (a displaced precedence
+  winner is logged), falling back to any declared PFD mask that covers it. If
+  some mask declares a band and none covers the pinned frequency,
+  `load_from_srs` raises `ValueError` and the run fails: examining another band
+  would silently change the Article 22 table and the reference ES antenna. Only
+  when no mask declares a band at all does the precedence pick stand.
+- **Persistence + reload**: the resolved normative config (`service`,
+  `frequency_run_*`, `rr_reference`, ref BW, ES diameter, pattern, limit
+  curve) is written into `sim_data.json` / `summary.json` under
+  `article22`, and shown textually on the Results page next to the curve.
+  The Runs **reload** restores the scenario (`reference_bandwidth_khz`,
+  `simulation_frequency_ghz`, `mask_id`) so a run reproduces exactly.
+
+---
+
+## 6. Track B — Aggregate studies: Resolution 76
+
+Track B holds candidate methods to compute the aggregate epfd↓ of several
+non-GSO systems, for comparison with the aggregate limits of Resolution 76. No
+ITU-R Recommendation defines this calculation yet; the methods follow the
+studies of ITU-R WP 4A and may change between versions. Track B results carry
+no compliance verdict.
+
+### 6.1 Methods 1 to 4
 
 The Aggregate page accepts ≥ 2 systems (each a `(upload_id, ntc_id)` tuple)
 and exposes four aggregation alternatives. All four run through the
@@ -439,8 +614,8 @@ and exposes four aggregation alternatives. All four run through the
 JSON schema (`ccdf_bins_db`, `ccdf_pct`, `max_epfd_dbw_m2_40khz`, `percentiles`)
 plus method-specific keys.
 
-The four methods are **not all normative** — they exist to support comparison
-of aggregation policies during the Resolution 76 studies.
+**None of the four methods is normative.** They exist to compare aggregation
+policies during the Resolution 76 studies.
 
 ---
 
@@ -559,7 +734,7 @@ geometries of each filing — exposes inhomogeneity between systems.
 
 ---
 
-### 4.3 Visual summary — aggregate method matrix
+### 6.2 Visual summary — aggregate method matrix
 
 ```mermaid
 graph LR
@@ -609,7 +784,7 @@ graph LR
     Inputs --> M4
 ```
 
-### 4.4 Common technical notes (all aggregate methods)
+### 6.3 Common technical notes (all aggregate methods)
 
 - **PMF convolution**: implemented in `src/s1588_studies/convolution.py`. The
   function `convolve_ccdfs_db(ccdfs)` converts dB-CCDF → linear PMF →
@@ -631,17 +806,28 @@ graph LR
   The selected point is highlighted in amber; the click model is
   single-select (`clickmode="event+select"` + `dragmode=False`).
 
+### 6.4 Single-entry ES×GSO grid study
+
+The Single-entry page offers an **ES×GSO grid** as a geometry source. It
+evaluates one system over a grid of earth-station positions and GSO pointings
+instead of running the WCGA, so it is a study of one system rather than the
+Recommendation's examination. It runs on the Track B machinery:
+`launcher.launch_s1588(method="method_2", kind="single")` → `s1588_worker` with
+`study_mode = single_grid`, using the `s1588_studies` grid engines
+(`single_pass`, `vectorized_kernel`). The Resolution 76 curves are not attached
+to these artifacts. §2.4 lists this as an open boundary question.
+
 ---
 
-### 4.5 Distributed processing (Ray)
+## 7. Distributed processing (Ray) — shared infrastructure
 
 Two granularities of fan-out, both through `lib/cluster.py`:
 
-1. **Across sub-simulations (aggregate)** — methods 1–5 dispatch
-   per-filing / per-geometry tasks (section 4.5.5).
+1. **Across sub-simulations (aggregate)** — methods 1–4 dispatch
+   per-filing / per-geometry tasks (section 7.5).
 2. **Inside a single simulation (single-entry & per-filing)** — the
    WCGA latitude sweep and the EPFD↓ time-chunk sweep are themselves
-   distributable via **injected executors** (section 4.5.7), so even one
+   distributable via **injected executors** (section 7.7), so even one
    heavy filing (e.g. a 24 h run) fans out across the cluster.
 
 Standalone (no Ray) is **not** a degenerate path: the engine already
@@ -660,7 +846,7 @@ action relevant for the current state:
 | `RAY CLUSTER UNREACHABLE` | mode = cluster_client but `ray.init` times out (8 s) | *Re-check*, *Restart head*, *Return to standalone* |
 | `RAY NOT INSTALLED` | `ray` import fails | *Reset to standalone* |
 
-#### 4.5.1 Modes
+### 7.1 Modes
 
 | Mode | Use | Effect |
 |---|---|---|
@@ -675,9 +861,9 @@ without benefit.
 tunnels every object/task through one gRPC stream that saturates and
 drops (`Put failed`, "Failed to reconnect the data channel") on large
 payloads — and on failure the run silently falls back to local-only. A
-native driver talks to the local raylet directly. See section 4.5.8.
+native driver talks to the local raylet directly. See section 7.8.
 
-#### 4.5.2 `runtime_env` shipping
+### 7.2 `runtime_env` shipping
 
 `cluster.uploads_runtime_env()` builds the runtime_env passed to
 `ray.init`:
@@ -710,7 +896,7 @@ native driver talks to the local raylet directly. See section 4.5.8.
   1 thread, so Ray's `num_cpus` cap = total active CPU threads (no
   Numba/OMP oversubscription).
 
-#### 4.5.3 Path resolver (3-level fallback)
+### 7.3 Path resolver (3-level fallback)
 
 Filing payloads carry **both** absolute and relative paths. The
 function `_resolve_filing_path` in `s1588_worker.py` tries, in order:
@@ -724,7 +910,7 @@ function `_resolve_filing_path` in `s1588_worker.py` tries, in order:
 So worker hosts may use a different username/home path than the
 driver — paths never need to match.
 
-#### 4.5.4 Dispatch helper
+### 7.4 Dispatch helper
 
 ```python
 cluster.parallel_starmap_progress(
@@ -760,7 +946,7 @@ Three scheduling refinements (all transparent to callers):
   `resolve_refs_in_tuple`. Cuts channel traffic from once-per-task to
   once-per-shared-object — the fix for `Put failed` at scale.
 
-#### 4.5.5 Task fan-out per method
+### 7.5 Task fan-out per method
 
 | Method | Tasks dispatched |
 |---|---|
@@ -769,7 +955,7 @@ Three scheduling refinements (all transparent to callers):
 | method_3 | joint sim sequential; post_sum `N` tasks parallel |
 | method_4 | `N` WCGAs + `N × N` (WCG × filing) sims |
 
-#### 4.5.6 Multi-machine flow
+### 7.6 Multi-machine flow
 
 ```mermaid
 sequenceDiagram
@@ -801,7 +987,7 @@ sequenceDiagram
     DR->>FS: write sim_data.json + summary.json
 ```
 
-#### 4.5.7 Executor injection — distributing inside one simulation
+### 7.7 Executor injection — distributing inside one simulation
 
 A single heavy filing's WCGA and EPFD↓ phases are distributable without
 the engine importing the app (dependency inversion):
@@ -827,7 +1013,7 @@ order); cross-node EPFD CCDF is bit-identical; cross-node WCGA matches
 to ~1e-5° on the continuous GSO longitude (FP noise across
 heterogeneous CPUs — well within engineering tolerance).
 
-#### 4.5.8 Per-run hardware capture (`lib/hwinfo.py`)
+### 7.8 Per-run hardware capture (`lib/hwinfo.py`)
 
 Every run records the hardware it executed on into `sim_data.json` /
 `summary.json` under a `hardware` block: `captured_by` (driver host
@@ -838,72 +1024,14 @@ shows **live** host CPU%/mem% (every 2 s) and per-node utilisation
 (throttled ~10 s probe; an inline psutil probe shipped by value so it
 runs on any node without `runtime_env`).
 
-### 4.6 Article 22 normative scenario selection
+---
 
-EPFD↓ compliance is judged against an **Article 22** limit curve whose
-shape depends on **service** (FSS/BSS), **frequency**, **ES antenna
-diameter** and **reference bandwidth**. A filing's PFD band may intersect
-several normative tables (22-1A…22-1E), so the applicable scenario is not
-unique. The UI exposes the choice as a tree, built from
-`list_article22_downlink_possibilities_for_masks`.
+## 8. Component architecture and end-to-end flows
 
-- **Shared helper** — `lib/art22_ui.py`:
-  - `system_bands(srs, ntc)` — a filing's **downlink (PFD) bands**, grouping
-    masks that share a `(freq_min, freq_max)`;
-  - `merge_intervals` / `intersect_sets` — interval algebra over bands;
-  - `art22_tree_for_bands(intervals)` — calls the engine
-    `list_article22_downlink_possibilities_for_masks` to expand the tree
-    **EPFD↓ → service → frequency run → option** (ES antenna · ref BW ·
-    pattern · limit curve), one leaf per normative combination.
-- **Where it appears**:
-  - **Single-entry** — tree over the system's own PFD bands; the chosen
-    leaf also **pins the PFD `mask_id`** (the band to simulate).
-  - **Aggregate / Launcher** — tree over the **common** downlink band
-    (intersection across selected systems); the leaf is one shared limit
-    config for the whole aggregate / every campaign method, and does **not**
-    pin a mask (each filing keeps its own).
-- **What a leaf overrides**: `service`, `es_antenna_diameter_m`,
-  `reference_bandwidth_khz`, `simulation_frequency_ghz` (and `mask_id` for
-  single-entry). These flow to the worker, which sets them on the cfg before
-  `apply_article22_limits_to_config` resolves the exact table row. The
-  Service / ES-antenna form widgets mirror the leaf so the run is visible
-  before launch. Time steps, WCGA settings, geometry and orbital dynamics are
-  untouched. The pinned **frequency run is not inert**, though: it drives
-  mask / `grp` resolution (so ε₀ can come from a different `grp.elev_min`) and
-  the Table 8 εGSO defaults, and `load_from_srs` resolves the §B3.3
-  operating-parameter set by frequency containment — a resolved set supersedes
-  ε₀ (`min_elevation_deg`), α₀ (`alpha0_deg`), MAX_CO_FREQ, MIN_ANGLE_AT_ES and
-  MIN_DURATION, the last of which selects §D5.1.4.1 vs §D5.1.4.2. Changing the
-  leaf can therefore change ε₀, α₀ and the satellite-selection algorithm itself.
-  Left on **Auto**, the engine auto-resolves per filing as before.
-- **PFD mask resolution precedence** (engine, `load_from_srs`): when no
-  `mask_id` is explicitly chosen, the single-mask case resolves it from
-  **`mask_lnk1` precedence** (`emi_rcp=E` → lowest `grp_id` → lowest
-  `seq_no`; wildcard `orb -1` first), falling back to the first declared PFD
-  only when the filing has no `mask_lnk1` assignment. An explicit choice
-  (Article 22 leaf, or a system registered with a specific mask) always
-  wins. Multi-mask filings (distinct masks per orbit/satellite via
-  `mask_lnk1`) use `PFDMaskMulti` — each satellite contributes with its own
-  mask in both WCGA and the EPFD↓ accumulation.
-  When a frequency run is pinned — which an Article 22 leaf always does —
-  resolution is **frequency-first**: the precedence candidates are filtered to
-  masks whose declared band contains that frequency (a displaced precedence
-  winner is logged), falling back to any declared PFD mask that covers it. If
-  some mask declares a band and none covers the pinned frequency,
-  `load_from_srs` raises `ValueError` and the run fails: examining another band
-  would silently change the Article 22 table and the reference ES antenna. Only
-  when no mask declares a band at all does the precedence pick stand.
-- **Persistence + reload**: the resolved normative config (`service`,
-  `frequency_run_*`, `rr_reference`, ref BW, ES diameter, pattern, limit
-  curve) is written into `sim_data.json` / `summary.json` under
-  `article22`, and shown textually on the Results page next to the curve.
-  The Runs **reload** restores the scenario (`reference_bandwidth_khz`,
-  `simulation_frequency_ghz`, `mask_id`) so a run reproduces exactly.
+This section shows the **architecture of each component** and the
+**end-to-end flow** of Track A (single-entry) and Track B (aggregate) runs.
 
-This section visualises the **architecture of each component** and the
-**end-to-end flow** of Single-entry and Aggregate runs.
-
-### 5.1 Module dependency graph
+### 8.1 Module dependency graph
 
 ```mermaid
 flowchart LR
@@ -1045,7 +1173,7 @@ the wrong way:
   not special.
 
 
-### 5.2 Persistence layer (`lib/storage.py`)
+### 8.2 Persistence layer (`lib/storage.py`)
 
 ```mermaid
 erDiagram
@@ -1112,7 +1240,7 @@ graph LR
     R --> P & S & U & H & C1 & C2 & C3 & C4 & C5 & I1 & I2 & I3
 ```
 
-### 5.3 Worker process model (subprocess + log streaming)
+### 8.3 Worker process model (subprocess + log streaming)
 
 ```mermaid
 sequenceDiagram
@@ -1149,7 +1277,7 @@ sequenceDiagram
     Note over L,DB: For Aggregate (s1588_worker), the worker<br>also invokes cluster.parallel_starmap_progress —<br>tasks fan out via Ray when mode = cluster_client
 ```
 
-### 5.4 UI navigation flow
+### 8.4 UI navigation flow
 
 ```mermaid
 stateDiagram-v2
@@ -1173,7 +1301,7 @@ stateDiagram-v2
     Help --> [*]
 ```
 
-### 5.5 Filing upload (Upload page)
+### 8.5 Filing upload (Upload page)
 
 ```mermaid
 sequenceDiagram
@@ -1207,7 +1335,7 @@ persisted **filing-name prefix** and the upload timestamp — e.g.
 is set on the Uploads page (`storage.apply_filing_prefix` renames all
 existing filings idempotently; `storage.set_upload_label` renames one).
 
-### 5.6 Single-entry run — end-to-end
+### 8.6 Track A · Single-entry run — end-to-end
 
 ```mermaid
 sequenceDiagram
@@ -1242,7 +1370,7 @@ sequenceDiagram
     LA->>FS: results visible on 8_Results page
 ```
 
-### 5.7 Aggregate — method dispatcher
+### 8.7 Track B · Aggregate — method dispatcher
 
 ```mermaid
 flowchart TD
@@ -1262,7 +1390,7 @@ flowchart TD
     ATT --> OUT[sim_data.json + summary.json]
 ```
 
-### 5.8 Aggregate · method_1 (Study 1)
+### 8.8 Track B · Aggregate · method_1 (Study 1)
 
 ```mermaid
 flowchart TD
@@ -1280,7 +1408,7 @@ flowchart TD
     CONV --> AGG --> PCT
 ```
 
-### 5.9 Aggregate · method_2 (Study 2 — grid + envelope)
+### 8.9 Track B · Aggregate · method_2 (Study 2 — grid + envelope)
 
 ```mermaid
 flowchart TD
@@ -1299,7 +1427,7 @@ flowchart TD
     All --> Env --> Top
 ```
 
-### 5.10 Aggregate · method_3 (Study 3 — joint, Method 2B)
+### 8.10 Track B · Aggregate · method_3 (Study 3 — joint, Method 2B)
 
 ```mermaid
 flowchart TD
@@ -1321,7 +1449,7 @@ flowchart TD
     Start --> PostSum --> Out
 ```
 
-### 5.11 Aggregate · method_4 (per-WCG sweep)
+### 8.11 Track B · Aggregate · method_4 (per-WCG sweep)
 
 ```mermaid
 flowchart TD
@@ -1340,7 +1468,7 @@ flowchart TD
     PerWCG --> Out
 ```
 
-### 5.12 Results page rendering
+### 8.12 Results page rendering
 
 ```mermaid
 flowchart TB
@@ -1367,7 +1495,7 @@ clicked point is mapped to the *Geometry* picker via exact rounded
 (`@st.dialog(width="large")`) with the selected geometry's CCDF +
 Article 22 / Resolution 76 limit overlays.
 
-### 5.13 Globe visualization per method
+### 8.13 Globe visualization per method
 
 | Method | ES (★ star) | GSO (◆ diamond) | Grid points |
 |---|---|---|---|
@@ -1387,9 +1515,9 @@ point's CCDF + the Article 22 / Resolution 76 limit curves overlaid
 
 ---
 
-## 6. Functional layers
+## 9. Functional layers
 
-### 6.1 Persistence (`lib/storage.py`)
+### 9.1 Persistence (`lib/storage.py`)
 
 Backend: **SQLite** (stdlib). Tables:
 
@@ -1405,7 +1533,7 @@ Artifacts on disk in `data/runs/<run_id>/`:
 - `sim_data.json` — full result (CCDF, percentiles, art22, res76, `identification`,
   `table17`, `epfd_type`, `input_source`)
 - `summary.json` — key metrics
-- `summary.html` — S.1503-4 §D7.3 examination report (§6.10)
+- `summary.html` — S.1503-4 §D7.3 examination report (§9.10)
 - `ccdf_epfd.csv`, `epfd_histogram.csv`, `epfd_timeseries.csv`(`.gz` over 50k pts),
   `geometries.csv`, `table17.csv`, `timebase.csv` (the §D4 time-step audit trail:
   N and Δt fine/coarse actually used, per system or joint) — CSV tables with `#`
@@ -1425,7 +1553,7 @@ Results page — they are not persisted.
 Foreign key: `systems.upload_id → uploads.id` (ON DELETE CASCADE). Cascade
 delete + file removal.
 
-### 6.2 Simulation execution (`lib/workers.py` + `lib/launcher.py` + `lib/job_runners/`)
+### 9.2 Simulation execution (`lib/workers.py` + `lib/launcher.py` + `lib/job_runners/`)
 
 **Worker process model:** every run is a Python subprocess that executes the
 corresponding worker script. The UI reads stdout via a thread + `queue.Queue`.
@@ -1448,7 +1576,7 @@ corresponding worker script. The UI reads stdout via a thread + `queue.Queue`.
 **Workers:**
 
 - `s1503_worker.py` — calls `run_wcg_downlink(cfg)`; serializes the result and
-  writes the per-run artifact/report stack (§6.10). When the engine raises
+  writes the per-run artifact/report stack (§9.10). When the engine raises
   `NoValidGeometry`, the worker catches it and writes a *completed*
   `compliance: "no_geometry"` `sim_data.json`/`summary.json` (carrying the
   exception `diagnostics`) instead of failing the run — the UI renders it as a
@@ -1457,14 +1585,14 @@ corresponding worker script. The UI reads stdout via a thread + `queue.Queue`.
   precisely.
 - `country_wcg_worker.py` — the same WCGA + EPFD↓ pipeline as `s1503_worker`,
   with the WCGA's ES domain restricted to `params['country_codes']` and an auto
-  per-orbit RAAN sweep (§6.14). Writes `country_constrained_wcg.json` beside the
+  per-orbit RAAN sweep (§9.14). Writes `country_constrained_wcg.json` beside the
   usual artifacts.
 - `s1588_worker.py` — implements `method_1..method_4` (convolution / grid /
   joint; plus a dormant `method_5` back-compat dispatch for pre-merge runs),
   reusing `src/s1588_studies` and `src/epfd_calculator`. Wraps
   each per-task body (`_single_filing_task`, `_at_geometry_task`) so it
   can run either sequentially or via `cluster.parallel_starmap_progress`
-  (Ray) — see section 4.5. A `NoValidGeometry` from any per-filing sim is caught
+  (Ray) — see section 7. A `NoValidGeometry` from any per-filing sim is caught
   and returned as an empty `no_geometry` sub-result so the aggregate keeps
   going. Same `FINISHED_AT` contract.
 
@@ -1474,7 +1602,7 @@ tries abs → CWD-relative (Ray `working_dir`) → `UPLOADS_DIR / rel`
 (local rsync). Remote workers never depend on the driver's
 home / username path.
 
-### 6.3 Visualization (`lib/plots.py`)
+### 9.3 Visualization (`lib/plots.py`)
 
 Plotly factories:
 
@@ -1487,22 +1615,22 @@ Plotly factories:
   orthographic globe with ES (star) + GSO (diamond) + optional grid.
 - `earth_3d_chart(satellites_xyz=...)` — 3D Plotly view (Cesium replacement).
 
-### 6.4 Theme / CSS (`lib/theme.py`)
+### 9.4 Theme / CSS (`lib/theme.py`)
 
 Type scale via CSS variables, contrast on buttons / inputs, Material Symbols
 icons injected via `:material/X:` (native support in Streamlit ≥ 1.36).
 Multiselect chips, dropdown menus and form widgets re-styled for dark theme
 consistency.
 
-### 6.5 Export (`lib/exports.py`)
+### 9.5 Export (`lib/exports.py`)
 
 XLSX campaign report via `openpyxl` + `pandas`. Three sheets:
 `campaign` (metadata), `runs` (status / method / metrics), `params`
 (denormalized). `run_to_xlsx(sim_data)` additionally builds a **per-run**
 ITU-BR-style workbook (`run_def` / `result_def` / `results` / `cdf` / `pdf`
-sheets, S.1503-4 §D7.3) offered from the Results page — see §6.10.
+sheets, S.1503-4 §D7.3) offered from the Results page — see §9.10.
 
-### 6.6 Cross-page state (`lib/state.py`)
+### 9.6 Cross-page state (`lib/state.py`)
 
 A small set of *current selections* persists to disk under
 `streamlit_app/data/state_*.json` and is shared across pages so that
@@ -1521,7 +1649,7 @@ Selections survive reloads (JSON on disk via
 numeric overrides do not transfer meaningfully between the
 single-entry and aggregate flows.
 
-### 6.7 Mask Viewer (`pages/B_Mask_Viewer.py`)
+### 9.7 Mask Viewer (`pages/B_Mask_Viewer.py`) — supporting tool
 
 Standalone interactive page — originally ported from a since-removed
 `visualization/mask_viewer.html`, and now the only viewer:
@@ -1543,7 +1671,7 @@ Standalone interactive page — originally ported from a since-removed
   all PFD masks across systems; selection is persisted via
   `current_system_id` + `current_mask_id`.
 
-### 6.8 Timezone display (`storage.fmt_local`)
+### 9.8 Timezone display (`storage.fmt_local`)
 
 All timestamps in the SQLite database are stored in **UTC** (`created_at`,
 `updated_at`, `finished_at`). UI columns labelled **(BRT)** are
@@ -1553,7 +1681,7 @@ converted to `America/Sao_Paulo` for display only via
 explicit). Workers and the launcher continue to write UTC, so Ray
 clusters spanning timezones stay consistent.
 
-### 6.9 Constellation viewer (`pages/C_Constellation.py`)
+### 9.9 Constellation viewer (`pages/C_Constellation.py`) — supporting tool
 
 Standalone page that renders the non-GSO constellation as a **3D globe
 snapshot at `t=0`**, built live from a registered filing — no simulation
@@ -1578,7 +1706,7 @@ Article 22 scenario), a **Só emissores / Todos** filter, and a colour mode
 orbital plane). Metrics panel reports N_total, emitters-in-scenario, plane
 count, altitude, inclination and eccentricity.
 
-### 6.10 Result artifacts & §D7.3 report stack (`lib/result_artifacts.py` + `lib/report.py` + `exports.run_to_xlsx`)
+### 9.10 Result artifacts & §D7.3 report stack (`lib/result_artifacts.py` + `lib/report.py` + `exports.run_to_xlsx`)
 
 Every finished single-entry run drops a normative artifact set next to
 `sim_data.json`, driven from the engine's streaming accumulator and the
@@ -1604,7 +1732,7 @@ Every finished single-entry run drops a normative artifact set next to
   page offers it and a Download-all `.zip` of the whole run directory on
   demand.
 
-### 6.11 Manual / parametric NGSO entry (`load_from_manual` + `constellation_templates` + `mdb_writer`)
+### 9.11 Manual / parametric NGSO entry (`load_from_manual` + `constellation_templates` + `mdb_writer`) — supporting tool
 
 The **Manual system** page (`pages/E_Manual_System.py`) defines an NGSO system
 with no SRS filing:
@@ -1625,7 +1753,7 @@ with no SRS filing:
   JET4 `<base>_SRS.mdb` + `<base>_Mask.mdb` pair cross-platform, or falls back
   to a YAML+mask-XML filing, then enters the normal Upload flow.
 
-### 6.12 Parametric PFD-mask generator (`mask_generator` + `mask_converter`)
+### 9.12 Parametric PFD-mask generator (`mask_generator` + `mask_converter`) — supporting tool
 
 The **Mask generator** page (`pages/F_Mask_Generator.py`) builds a PFD mask
 from beam parameters (`src.mask_generator`):
@@ -1646,7 +1774,7 @@ from beam parameters (`src.mask_generator`):
 * `write_pfd_mask_xml` serialises the §C4.2 (Table 5) XML, round-trippable
   through `PFDMaskXML` and usable directly as a Manual-System mask.
 
-### 6.13 National band occupancy (`lib/occupancy.py` + `lib/freq_bands.py` + `lib/band_chart.py`)
+### 9.13 National band occupancy (`lib/occupancy.py` + `lib/freq_bands.py` + `lib/band_chart.py`) — supporting tool
 
 Frequency-occupancy survey for **any** administration. The country is a *filter
 over a country-agnostic index*, not a property of the index — the page started
@@ -1697,7 +1825,7 @@ catalogue with its own band label and SNS notices that carry none.
 `st.markdown` — the same shared-axis chart Aggregate uses, with a
 common-overlap row.
 
-### 6.14 Territorial (country-constrained) WCGA (`src/country_constrained_wcg.py` + `lib/job_runners/country_wcg_worker.py`)
+### 9.14 Territorial (country-constrained) WCGA (`src/country_constrained_wcg.py` + `lib/job_runners/country_wcg_worker.py`) — Track A, option outside the Recommendation
 
 Picking countries under **Single-entry → Geometry → S.1503-4 WCGA** routes the
 launch to `launcher.launch_country_wcg` instead of `launch_s1503`. The worker
@@ -1723,7 +1851,7 @@ selected geometry) beside the usual stack, plus
 inside `sim_data.json` / `summary.json`. `pages/G_Country_Single_entry.py` is a
 redirect stub kept for bookmarks from when this was its own page.
 
-### 6.15 §B3.3 operating parameters and the windowed EPFD↓ path (`src/operating_params.py`)
+### 9.15 §B3.3 operating parameters and the windowed EPFD↓ path (`src/operating_params.py`) — Track A
 
 The non-GSO operating regime lives in an **XML file per frequency range**, not in
 the SRS `sat_oper` table — which is why a parser was needed before MIN_DURATION
@@ -1744,21 +1872,21 @@ to Part B, a resolved set **supersedes** the SRS tables for that band.
   latitude plus azimuth interpolation for MIN_ELEV.
 
 MIN_DURATION is what selects the engine path: non-zero at the examined ES
-latitude → `run_epfd_simulation_windowed` (§4.1.1), zero → the standard
+latitude → `run_epfd_simulation_windowed` (§5.2), zero → the standard
 §D5.1.4.1 `run_epfd_simulation`. The choice is data-driven and is reported, with
 its Step 19/20 diagnostics and any deviation, on Results and in `summary.html`.
 
 
 ---
 
-## 7. Python libraries — function ↔ package map
+## 10. Python libraries — function ↔ package map
 
 `requirements.txt` pins **exact** versions (`==`). The numbers below are those
 pins — the tested configuration, not floors. The project currently runs on
 numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 `streamlit_app/pyproject.toml` are not the supported configuration.
 
-### 7.1 Numerical core
+### 10.1 Numerical core
 
 | Package | Pinned version | Function / Component | Use |
 |---|---|---|---|
@@ -1769,7 +1897,7 @@ numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 | `pyarrow` | 24.0.0 | `src/orbit_tracks_parquet.py` | Parquet track segments for the standalone CZML export (`src/export_visualization.py`) — not reached by the Streamlit app |
 | stdlib `multiprocessing` | — | EPFD worker pool | process spawning |
 
-### 7.2 SRS / mask reading
+### 10.2 SRS / mask reading
 
 | Package | Pinned version | Function | Use |
 |---|---|---|---|
@@ -1777,7 +1905,7 @@ numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 | stdlib `xml.etree` | — | `pfd_mask.PFDMaskXML`, `operating_params.parse_operating_params_xml` | PFD-mask XML and the §B3.3 `<non_gso_operating_parameters>` sets. The Upload page accepts `.mdb` plus operating-parameter `.xml` |
 | stdlib `zipfile` | — | `srs_reader.read_pfd_mask_xml_from_mdb`, `operating_params.load_from_mask_mdb` | unzips the OLE blob to recover the XML (masks, and the `f_mask='R'` operating-parameter sets) |
 
-### 7.3 Streamlit UI
+### 10.3 Streamlit UI
 
 | Package | Pinned version | Function / Component | Use |
 |---|---|---|---|
@@ -1789,7 +1917,7 @@ numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 | `matplotlib` | 3.10.9 | `lib/result_artifacts.py` | **required, not a fallback** — the headless (Agg) per-run PNGs |
 | `pyyaml` | 6.0.3 | local configs, YAML filings | `config.yaml` and the YAML SRS-equivalent |
 
-### 7.4 Persistence
+### 10.4 Persistence
 
 | Package | Pinned version | Function | Use |
 |---|---|---|---|
@@ -1798,7 +1926,7 @@ numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 | stdlib `json` | — | `lib/storage.py`, artifacts | serialization |
 | stdlib `shutil` | — | cascade delete | removal of `data/runs/<id>/` |
 
-### 7.5 Process execution
+### 10.5 Process execution
 
 | Package | Pinned version | Function | Use |
 |---|---|---|---|
@@ -1806,20 +1934,20 @@ numpy 2.x and pandas 3.x; the `>=` floors in the legacy
 | stdlib `threading` | — | `lib/workers.py`, `lib/cluster.py` | non-blocking stdout reader; bounded `ray.init` via daemon thread |
 | stdlib `queue` | — | `lib/workers.py` | log line buffer |
 
-### 7.5b Distributed processing (optional)
+### 10.5b Distributed processing (optional)
 
 | Package | Pinned version | Function | Use |
 |---|---|---|---|
 | `ray[default]` | 2.55.1 | `lib/cluster.py` | task fan-out across local cores or remote workers; `runtime_env` for code + data shipping; Ray Client (`ray://...`) requires the `[default]` extra |
 
-### 7.6 Testing / quality
+### 10.6 Testing / quality
 
 | Package | Pinned version | Function | Use |
 |---|---|---|---|
 | `pytest` | — (dev only, not in `requirements.txt`) | `streamlit_app/tests/` — 42 modules | unit / integration / normative conformance |
 | `ruff` | — (dev only, optional) | linting | code-style enforcement |
 
-### 7.7 Packaging / distribution
+### 10.7 Packaging / distribution
 
 There is **no root `pyproject.toml`** and the project is not `pip install -e .`.
 Installation is `uv venv --python 3.12.3` plus
@@ -1832,7 +1960,7 @@ used. Distribution is by `git clone` (or a GitHub ZIP), not by a wheel.
 | `uv` | interpreter + venv + installer | pins the exact CPython patch (3.12.3) the Ray cluster requires |
 | `pip` | fallback resolver | only inside the venv, e.g. to build the offline wheelhouse |
 
-### 7.8 **Explicitly excluded** packages
+### 10.8 **Explicitly excluded** packages
 
 | Package | Exclusion reason |
 |---|---|
@@ -1847,7 +1975,7 @@ used. Distribution is by `git clone` (or a GitHub ZIP), not by a wheel.
 | JavaScript SPA frameworks + bundlers | Other language / client-server |
 | Cesium | Proprietary technology / JS |
 
-### 7.9 Operating system dependencies
+### 10.9 Operating system dependencies
 
 | Component | OS package | Justification |
 |---|---|---|
@@ -1858,13 +1986,13 @@ used. Distribution is by `git clone` (or a GitHub ZIP), not by a wheel.
 
 SHARC-Orbit targets **Linux, macOS and WSL2**. **Native Windows** also runs
 the standalone Streamlit app (`.mdb` parsing is pure-Python; `multiprocessing`
-falls back to `spawn`), with reduced features — see Section 10.
+falls back to `spawn`), with reduced features — see Section 13.
 
 ---
 
-## 8. Data flow
+## 11. Data flow
 
-### 8.1 Filing upload
+### 11.1 Filing upload
 
 ```mermaid
 flowchart LR
@@ -1887,7 +2015,7 @@ predates the feature and no column was added — and reach every worker as
 `params['op_param_paths']`. Validation runs **here**, at upload, so a §B5.2 range
 error fails before a run is launched rather than in the middle of one.
 
-### 8.2 Single-entry (S.1503-4)
+### 11.2 Track A · Single-entry (S.1503-4)
 
 ```mermaid
 flowchart TB
@@ -1911,7 +2039,7 @@ flowchart TB
     A --> Q
     Q -->|WCGA| B1 --> D1
     Q -->|territorial| B2 --> D2
-    Q -->|ES×GSO grid| B3 --> D3
+    Q -->|"ES×GSO grid<br>(Track B study, §6.4)"| B3 --> D3
     B1 --> C
     B2 --> C
     B3 --> C
@@ -1924,7 +2052,7 @@ flowchart TB
     H --> I
 ```
 
-### 8.3 Aggregate
+### 11.3 Track B · Aggregate studies
 
 ```mermaid
 flowchart LR
@@ -1946,13 +2074,15 @@ flowchart LR
 
 ---
 
-## 9. Project guarantees
+## 12. Project guarantees
 
 | Guarantee | Implementation |
 |---|---|
 | Open source, Python, documented | `SIMULATOR-WG/SHARC-Orbit` repository (private→public); manuals in `docs/`; docstrings; in-app `pages/A_Help.py` |
 | No other languages / proprietary tech / auth | 100 % Python stack; no client-server framework, no JS frameworks, no auth stack; local Streamlit without login |
 | No external APIs | No machine API is called and no credential is held; the engine's input is still local SRS/mask files. National occupancy adds **user-triggered** catalogue downloads over stdlib `urllib.request` from published ITU (WIC / BR IFIC) and administration URLs — nothing is fetched automatically, and every catalogue can instead be supplied as a local upload |
+| Single-entry follows the Recommendation | Track A defaults are S.1503-4; every departure is an option, off by default (§2.2) |
+| Aggregate is labelled as a study | Track B artifacts record the method and carry no compliance verdict (§2.3) |
 | Campaign spreadsheet | `lib/exports.py` produces XLSX campaign reports |
 | Optional distributed processing | `lib/cluster.py` wraps Ray; standalone fallback path is identical; Ray is opt-in via the Cluster page |
 | Public GitHub repository | `SIMULATOR-WG/SHARC-Orbit` |
@@ -1961,8 +2091,11 @@ flowchart LR
 
 ---
 
-## 10. Points of attention
+## 13. Points of attention
 
+- **Track boundary**: single-entry (Track A) and aggregate (Track B) still
+  share some code; §2.4 lists each coupling and its effect. None changes a
+  Track A result.
 - **`numba` / `scipy` / `numpy` have C/Fortran backends**: they are Python
   packages of the scientific ecosystem (NumFOCUS). The project code is 100 %
   Python.
@@ -2026,7 +2159,7 @@ flowchart LR
 
 ---
 
-## 11. Maintenance and evolution
+## 14. Maintenance and evolution
 
 - **Source of truth:** `origin` → `SIMULATOR-WG/SHARC-Orbit` — the working
   repository *is* the public one; there is no separate publication step.
@@ -2036,10 +2169,15 @@ flowchart LR
   convolution) and UI/lib wiring (occupancy catalogues, the national catalogue
   format, band chart, result artifacts, hwinfo, MDB writer). Several UI suites
   are driven through Streamlit's own `AppTest`.
+- **Change control by track:** a change to Track A cites the S.1503-4 clause it
+  implements or fixes and keeps the Recommendation as the default (§2.3).
+  Track B methods can be added, changed or retired as the WP 4A studies
+  progress; a retired method keeps a dormant dispatch so historical runs still
+  reload (as Method 5 does).
 
 ---
 
-**Last update:** 2026-09-17 (**§B3.3 operating parameters + windowed track-duration EPFD↓** — `src/operating_params.py` parses and validates the `<non_gso_operating_parameters>` sets from the mask MDB `f_mask='R'`/`mask_lnk3` blobs or uploaded XML, validated at upload time; `epfd_calculator.run_epfd_simulation_windowed` runs §D5.1.3/§D5.1.4.2 on ONE single-pass `N_TotalSteps` timeline with per-window CCDFs, a worst-per-level envelope, Step 19/20 diagnostics and the `or_rescues_capped` Step-20 reading; §D7.1.3 Step 4-5 decides on the probability, not the margin. **Territorial WCGA** — `src/country_constrained_wcg.py` + `lib/job_runners/country_wcg_worker.py` + `launcher.launch_country_wcg`, with the per-orbit auto RAAN sweep keyed on §D4.6.1 `f_stn_keep`; `G_Country_Single_entry.py` folded into Single-entry as a redirect. **National band occupancy** — generalised from Brazil-only to any administration: `lib/occupancy.py` (← `lib/br_occupancy.py`), `pages/H_National_Occupancy.py` (← `pages/H_Brazil_Occupancy.py`), `lib/freq_bands.py`, `lib/band_chart.py`, a registry of independently indexed filing catalogues, country as a query-time filter, and ITU WIC / BR IFIC / national-catalogue ingestion. Previously, 2026-07-03: Manual/parametric NGSO entry — `E_Manual_System.py`, `load_from_manual`, `constellation_templates`, Jackcess `mdb_writer`; parametric PFD-mask generator — `F_Mask_Generator.py`, `mask_generator` with native Option 1 + Option 2 + GSO-arc mitigation; per-run artifact + S.1503-4 §D7.3 report stack — `result_artifacts.py`, `report.py`/`summary.html`, `exports.run_to_xlsx`, Download-all zip; structured `NoValidGeometry`/`InvalidManualGeometry` outcomes with a `no_geometry` run result; southern-hemisphere signed-α fix §D6.4.4.3; previously: Constellation viewer page
+**Last update:** 2026-11-13 (**Track A / Track B split** — new §2 on the normative scope; sections regrouped into Track A single-entry (§5), Track B aggregate studies (§6) and shared infrastructure; module and page tables tagged by track; known couplings listed in §2.4). Previously, 2026-09-17 (**§B3.3 operating parameters + windowed track-duration EPFD↓** — `src/operating_params.py` parses and validates the `<non_gso_operating_parameters>` sets from the mask MDB `f_mask='R'`/`mask_lnk3` blobs or uploaded XML, validated at upload time; `epfd_calculator.run_epfd_simulation_windowed` runs §D5.1.3/§D5.1.4.2 on ONE single-pass `N_TotalSteps` timeline with per-window CCDFs, a worst-per-level envelope, Step 19/20 diagnostics and the `or_rescues_capped` Step-20 reading; §D7.1.3 Step 4-5 decides on the probability, not the margin. **Territorial WCGA** — `src/country_constrained_wcg.py` + `lib/job_runners/country_wcg_worker.py` + `launcher.launch_country_wcg`, with the per-orbit auto RAAN sweep keyed on §D4.6.1 `f_stn_keep`; `G_Country_Single_entry.py` folded into Single-entry as a redirect. **National band occupancy** — generalised from Brazil-only to any administration: `lib/occupancy.py` (← `lib/br_occupancy.py`), `pages/H_National_Occupancy.py` (← `pages/H_Brazil_Occupancy.py`), `lib/freq_bands.py`, `lib/band_chart.py`, a registry of independently indexed filing catalogues, country as a query-time filter, and ITU WIC / BR IFIC / national-catalogue ingestion. Previously, 2026-07-03: Manual/parametric NGSO entry — `E_Manual_System.py`, `load_from_manual`, `constellation_templates`, Jackcess `mdb_writer`; parametric PFD-mask generator — `F_Mask_Generator.py`, `mask_generator` with native Option 1 + Option 2 + GSO-arc mitigation; per-run artifact + S.1503-4 §D7.3 report stack — `result_artifacts.py`, `report.py`/`summary.html`, `exports.run_to_xlsx`, Download-all zip; structured `NoValidGeometry`/`InvalidManualGeometry` outcomes with a `no_geometry` run result; southern-hemisphere signed-α fix §D6.4.4.3; previously: Constellation viewer page
 (`pages/C_Constellation.py`) — 3D `t=0` globe of the non-GSO constellation
 built live from the SRS `.mdb`, filtered by Article 22 scenario /
 emitters-in-band (`grp ⋈ mask_lnk1`), coloured by emitter status or orbital
