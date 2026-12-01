@@ -528,6 +528,7 @@ if sel_ids and sys_tx_coverage:
         _chart_rows,
         title="Band occupancy — downlink",
         shared_scale=True,
+        subbands=len(sys_tx_coverage) >= 2,
         marker_ghz=_pinned_freq_ghz,
         marker_label=(f"{_pinned_freq_ghz * 1000.0:.2f} MHz (frequency run)"
                       if _pinned_freq_ghz is not None else None),

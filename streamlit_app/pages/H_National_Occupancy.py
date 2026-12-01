@@ -3,7 +3,8 @@
 Survey of frequency occupancy in one country. A national licensed catalogue is
 optional and is uploaded by the administration; the filings come from a
 complete SRS. Selecting systems draws the same shared-axis occupancy strips
-used on Aggregate, including the common-overlap row.
+used on Aggregate, including the common-overlap row and the sub-band
+combinations row.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ import streamlit as st
 
 from lib import occupancy as occ
 from lib import theme
-from lib.band_chart import st_bands_chart
+from lib.band_chart import st_bands_chart, subband_segments
 from lib.manual import help_expander
 from lib.state import set_persisted_state, use_persisted_state
 
@@ -1139,7 +1140,37 @@ st_bands_chart(
     title=f"Band occupancy — {country or 'all countries'} — {direction}",
     shared_scale=True,
     span_ghz=_chart_range,
+    subbands=len(selected) >= 2,
 )
+
+# Sub-band combinations: the same pieces the last chart row draws, as a table.
+# Built on the whole selection, not on the chart window, like the metrics.
+if len(selected) >= 2:
+    _sb = subband_segments([(s.label(), s.intervals(direction))
+                            for s in selected])
+    _n_combo = len({g["members"] for g in _sb})
+    st.caption(
+        f"**Sub-band combinations**: the axis is cut at every edge of every "
+        f"selected system's bands — {len(_sb)} sub-band(s), {_n_combo} distinct "
+        "combination(s) of systems. Darker = used by more of them (solid = "
+        "all). Hover a piece for its edges and the systems on it."
+    )
+    with st.expander(f"Sub-bands table ({len(_sb)})"):
+        _sb_df = pd.DataFrame([{
+            "from (GHz)": round(g["lo"], 6),
+            "to (GHz)": round(g["hi"], 6),
+            "width (MHz)": round((g["hi"] - g["lo"]) * 1000.0, 3),
+            "band": "/".join(occ.letter_bands_for([(g["lo"], g["hi"])])) or "—",
+            "n systems": len(g["members"]),
+            "systems": "; ".join(g["names"]),
+        } for g in _sb])
+        st.dataframe(_sb_df, hide_index=True, width="stretch")
+        st.download_button(
+            "Download sub-bands as CSV",
+            data=_sb_df.to_csv(index=False).encode("utf-8"),
+            file_name=f"subbands_{country or 'all'}_{direction}.csv",
+            mime="text/csv", icon=":material/download:",
+        )
 
 rows = []
 for s in selected:

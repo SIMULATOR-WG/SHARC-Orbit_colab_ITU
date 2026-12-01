@@ -16,6 +16,10 @@ segments use a single green (identity lives in the row label, never in a
 hue); the "common overlap" row is set apart structurally (ring + bold
 label), and the frequency marker is the amber status color. Native
 ``title`` tooltips carry the exact ranges.
+
+``subbands=True`` appends a "Sub-band combinations" row: the axis is cut at
+every edge of every row's bands, and each piece is shaded by how many rows
+occupy it (one hue, darkest = all of them); its tooltip names them.
 """
 from __future__ import annotations
 
@@ -56,6 +60,12 @@ _CSS = """
 .so-bc-row.common .so-bc-track { outline: 1px solid var(--so-accent, #4fd1c5);
                                  outline-offset: 1px; }
 .so-bc-row.common .so-bc-label { font-weight: 700; }
+.so-bc-row.subbands .so-bc-label { font-weight: 700; }
+.so-bc-sb { position: absolute; top: 0; bottom: 0; min-width: 2px;
+            background: %(green)s;
+            box-shadow: inset -1px 0 0 rgba(10, 14, 23, 0.85);
+            font-size: 11px; line-height: 18px; text-align: center;
+            font-weight: 600; overflow: hidden; white-space: nowrap; }
 .so-bc-marker { position: absolute; top: -2px; bottom: -2px; width: 2px;
                 background: %(marker)s; border-radius: 1px; }
 .so-bc-under { display: flex; justify-content: space-between;
@@ -67,6 +77,7 @@ _CSS = """
               margin-top: 4px; }
 .so-bc-legend { font-size: var(--so-fs-caption, 12px); opacity: 0.75;
                 margin-top: 6px; }
+.so-bc-chip.ramp { width: 34px; }
 .so-bc-chip { display: inline-block; width: 10px; height: 10px;
               border-radius: 2px; vertical-align: -1px; margin-right: 4px; }
 </style>
@@ -119,6 +130,86 @@ def _seg_html(lo: float, hi: float, x0: float, x1: float,
             f'width:{width:.3f}%;" title="{tip}"></div>')
 
 
+def subband_segments(
+    sets: "list[tuple[str, list[tuple[float, float]]]]",
+) -> "list[dict]":
+    """Every sub-band the sets use, with which of them use it.
+
+    ``sets`` is ``[(name, [(lo, hi), ...]), ...]``. The frequency axis is cut
+    at every edge of every set; each piece between two cuts that at least one
+    set occupies is a sub-band. Neighbouring pieces held by exactly the same
+    sets are joined, so a cut only appears where the combination changes.
+    One sweep over the edges, so it holds for hundreds of systems.
+
+    Returns ``[{"lo", "hi", "members": (idx, ...), "names": [str, ...]}]``
+    sorted by frequency; ``members`` index into ``sets``.
+    """
+    events: "dict[float, list[tuple[int, int]]]" = {}
+    for k, (_name, ivs) in enumerate(sets):
+        for lo, hi in ivs or []:
+            lo, hi = float(lo), float(hi)
+            if hi > lo:
+                events.setdefault(lo, []).append((+1, k))
+                events.setdefault(hi, []).append((-1, k))
+    xs = sorted(events)
+    # A counter, not a set: one system's own unmerged ranges may overlap.
+    depth: "dict[int, int]" = {}
+    out: "list[dict]" = []
+    for x, nxt in zip(xs, xs[1:] + [None]):
+        for sign, k in events[x]:
+            depth[k] = depth.get(k, 0) + sign
+        if nxt is None:
+            continue
+        members = tuple(sorted(k for k, d in depth.items() if d > 0))
+        if not members:
+            continue
+        if (out and out[-1]["members"] == members
+                and abs(out[-1]["hi"] - x) < 1e-12):
+            out[-1]["hi"] = nxt
+            continue
+        out.append({"lo": x, "hi": nxt, "members": members,
+                    "names": [sets[k][0] for k in members]})
+    return out
+
+
+def _sb_alpha(n: int, n_total: int) -> float:
+    """Shade of a sub-band used by ``n`` of ``n_total``: faint → solid."""
+    if n_total <= 1:
+        return 1.0
+    return 0.22 + 0.78 * (n - 1) / (n_total - 1)
+
+
+def _sb_html(seg: dict, lo: float, hi: float, x0: float, x1: float,
+             n_total: int, max_names: int = 8) -> str:
+    """One drawn sub-band (``lo``/``hi`` may be trimmed to the axis)."""
+    span = max(x1 - x0, 1e-12)
+    left = (lo - x0) / span * 100.0
+    width = max((hi - lo) / span * 100.0, 0.15)
+    n = len(seg["members"])
+    a = _sb_alpha(n, n_total)
+    names = seg["names"]
+    who = [f"• {x}" for x in names[:max_names]]
+    if len(names) > max_names:
+        who.append(f"… +{len(names) - max_names} more")
+    t_lo, t_hi = seg["lo"], seg["hi"]
+    lines = [
+        f"{_fmt_mhz(t_lo)} – {_fmt_mhz(t_hi)}{_band_suffix(t_lo, t_hi)}"
+        f" ({(t_hi - t_lo) * 1000.0:,.3f} MHz)",
+        f"{n} of {n_total} system{'s' if n_total != 1 else ''}:",
+        *who,
+    ]
+    # A line break inside a title attribute is a character reference.
+    tip = "&#10;".join(_html.escape(x) for x in lines)
+    # The count is written on the piece when there is room for it; dark ink on
+    # the solid end of the ramp, light ink on the faint end.
+    txt = str(n) if width >= 2.2 else ""
+    # Shade on the background only: an ``opacity`` would fade the count too.
+    ink = "#0a0e17" if a >= 0.6 else "var(--so-text, #e6eaf2)"
+    return (f'<div class="so-bc-sb" style="left:{left:.3f}%;width:{width:.3f}%;'
+            f'background:rgba(94, 179, 122, {a:.3f});color:{ink};" '
+            f'title="{tip}">{txt}</div>')
+
+
 def clip_bands(
     bands: "list[tuple[float, float]]",
     span: "tuple[float, float] | None",
@@ -150,6 +241,8 @@ def bands_chart_html(
     marker_ghz: float | None = None,
     marker_label: str | None = None,
     span_ghz: "tuple[float, float] | None" = None,
+    subbands: bool = False,
+    subbands_label: str = "Sub-band combinations",
 ) -> str:
     """Build the chart HTML.
 
@@ -162,7 +255,19 @@ def bands_chart_html(
     the data. Everything outside is trimmed away, so a chart of systems that
     also hold C-band assignments can be read at Ka resolution rather than being
     squeezed into the right-hand tenth of the track.
+
+    ``subbands`` (shared scale only) appends one row cut into every sub-band
+    the non-common rows use, shaded by how many of them occupy each piece
+    (see ``subband_segments``). Computed on the untrimmed bands, so a tooltip
+    states the real sub-band even when the axis trims it.
     """
+    sb_segs: "list[dict]" = []
+    sb_total = 0
+    if subbands and shared_scale:
+        _sets = [(str(r.get("label") or ""), list(r.get("bands") or []))
+                 for r in rows if r.get("kind") != "common"]
+        sb_total = len(_sets)
+        sb_segs = subband_segments(_sets)
     if span_ghz is not None:
         # Keep the untrimmed edges beside the trimmed ones: the drawing uses the
         # trimmed pair, the tooltip states the real assignment.
@@ -249,6 +354,35 @@ def bands_chart_html(
             f'{under}</div></div>'
         )
 
+    if sb_total >= 2:
+        x0, x1 = gmin, gmax
+        drawn = []
+        for seg in sb_segs:
+            lo, hi = seg["lo"], seg["hi"]
+            if span_ghz is not None:
+                lo, hi = max(lo, x0), min(hi, x1)
+                if hi <= lo:
+                    continue
+            drawn.append(_sb_html(seg, lo, hi, x0, x1, sb_total))
+        n_shown = len(drawn)
+        n_combo = len({seg["members"] for seg in sb_segs
+                       if seg["hi"] > x0 and seg["lo"] < x1})
+        if marker_ghz is not None and x0 <= float(marker_ghz) <= x1:
+            mpos = (float(marker_ghz) - x0) / (x1 - x0) * 100.0
+            drawn.append(f'<div class="so-bc-marker" style="left:{mpos:.3f}%;">'
+                         '</div>')
+        parts.append(
+            '<div class="so-bc-row subbands">'
+            f'<div class="so-bc-label">{_html.escape(subbands_label)}'
+            '<span class="so-bc-sub">shade = how many systems use it</span>'
+            '</div>'
+            f'<div class="so-bc-body"><div class="so-bc-track">{"".join(drawn)}'
+            '</div><div class="so-bc-under"><span></span>'
+            f'<span>({n_shown} sub-band{"s" if n_shown != 1 else ""} · '
+            f'{n_combo} combination{"s" if n_combo != 1 else ""})</span>'
+            '<span></span></div></div></div>'
+        )
+
     if shared_scale:
         mid = ""
         if marker_ghz is not None:
@@ -267,6 +401,10 @@ def bands_chart_html(
         legend += (f' &nbsp; <span class="so-bc-chip" '
                    f'style="background:{_GREEN_SOFT};outline:1px dashed '
                    f'{_GREEN}"></span>PFD mask band')
+    if sb_total >= 2:
+        legend += (f' &nbsp; <span class="so-bc-chip ramp" style="background:'
+                   f'linear-gradient(90deg, rgba(94,179,122,{_sb_alpha(1, sb_total):.2f}),'
+                   f' {_GREEN})"></span>sub-band used by 1 → {sb_total} systems')
     if marker_ghz is not None:
         legend += (f' &nbsp; <span class="so-bc-chip" '
                    f'style="background:{_MARKER}"></span>simulation frequency')

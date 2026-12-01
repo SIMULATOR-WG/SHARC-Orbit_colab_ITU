@@ -176,3 +176,54 @@ def test_span_with_nothing_inside_says_so():
         span_ghz=(19.7, 20.2),
     )
     assert "No declared band in the selected range." in html
+
+
+def test_subband_segments_cuts_at_every_edge():
+    from streamlit_app.lib.band_chart import subband_segments  # noqa: PLC0415
+    segs = subband_segments([
+        ("A", [(10.7, 12.0)]),
+        ("B", [(11.0, 12.5)]),
+        ("C", [(11.5, 11.8), (13.0, 14.0)]),
+    ])
+    got = [(round(g["lo"], 3), round(g["hi"], 3), g["names"]) for g in segs]
+    assert got == [
+        (10.7, 11.0, ["A"]),
+        (11.0, 11.5, ["A", "B"]),
+        (11.5, 11.8, ["A", "B", "C"]),
+        (11.8, 12.0, ["A", "B"]),
+        (12.0, 12.5, ["B"]),
+        (13.0, 14.0, ["C"]),          # the gap 12.5–13.0 is no sub-band
+    ]
+
+
+def test_subband_segments_joins_same_combination():
+    from streamlit_app.lib.band_chart import subband_segments  # noqa: PLC0415
+    # A's touching / overlapping own ranges must not cut the axis or drop A.
+    segs = subband_segments([("A", [(10.0, 11.0), (11.0, 12.0), (10.5, 11.5)]),
+                             ("B", [(9.0, 13.0)])])
+    assert [(g["lo"], g["hi"], g["members"]) for g in segs] == [
+        (9.0, 10.0, (1,)), (10.0, 12.0, (0, 1)), (12.0, 13.0, (1,))]
+
+
+def test_subbands_row_rendered():
+    rows = [
+        {"label": "SYS-A", "bands": [(10.7, 12.0)], "kind": "tx"},
+        {"label": "SYS-B", "bands": [(11.0, 12.5)], "kind": "tx"},
+        {"label": "Common", "bands": [(11.0, 12.0)], "kind": "common"},
+    ]
+    html = bands_chart_html(rows, shared_scale=True, subbands=True)
+    assert 'so-bc-row subbands' in html
+    assert html.count('class="so-bc-sb"') == 3     # A | A+B | B
+    assert "(3 sub-bands · 3 combinations)" in html
+    assert "2 of 2 systems:" in html               # tooltip names the pair
+    assert "SYS-A" in html and "1 → 2 systems" in html
+    # The common row is not one of the systems being combined.
+    assert "of 3 systems" not in html
+    # Trimmed to a window: only the pieces inside are drawn.
+    html = bands_chart_html(rows, shared_scale=True, subbands=True,
+                            span_ghz=(11.2, 11.9))
+    assert html.count('class="so-bc-sb"') == 1
+    assert "(1 sub-band · 1 combination)" in html
+    # Off by default, and needs two systems.
+    assert "so-bc-row subbands" not in bands_chart_html(rows)
+    assert "so-bc-row subbands" not in bands_chart_html(rows[:1], subbands=True)

@@ -24,14 +24,16 @@ numerical results may change, and some parts are still being validated.
 
 SHARC-Orbit does two different things, and it matters which one you are using.
 
-**Single-entry follows the Recommendation.** It checks one non-GSO system
+**Single-entry following the Recommendation ITU-R S.1503-4.** The version of
+SHARC-Orbit in the main branch allows checking the compliance of a non-GSO system
 against the single-entry epfd↓ limits of Article 22. The calculation is the
 one defined in Recommendation ITU-R S.1503-4: it searches for the worst-case
 geometry, simulates the epfd↓ over time, builds the CCDF and gives a Pass or
 Fail for each limit point (Table 17), with a summary report laid out as in
-§D7.3. This part changes only to follow the Recommendation or to fix a defect.
+§D7.3. In addition, different branches of this repository are used for specific
+studies on potential modifications to the ITU-R S.1503-4 components.
 
-**Aggregate is a set of studies.** It combines several non-GSO systems and
+**Aggregate is a set of studies related to Res. 76.** It combines several non-GSO systems and
 compares them with the aggregate epfd↓ limits of Resolution 76. No ITU-R
 Recommendation defines this calculation yet. SHARC-Orbit offers four candidate
 methods that are being discussed in ITU-R WP 4A. Their results show the
